@@ -29,6 +29,15 @@ const {
 	placeholder = "search or #tag (try #food, -#draft, #food|#cocktail)",
 } = Astro.props;
 
+// KNOWN LEAK, ACCEPTED: this manifest ships the title, excerpt, and
+// description of every entry the page passes in (published AND scheduled)
+// as inline JSON, and the browser holds all of it in memory for the
+// client-side filter. Hiding a scheduled post before its publish date is
+// cosmetic; its text is already in the page source and in RAM. That is a
+// deliberate trade: the site is small enough that shipping everything is
+// cheap, and keeping search client-side means the site stays static, with
+// free hosting and no backend. Revisit if the corpus grows large or if
+// anything that must not be public before its date goes through this path.
 const manifest = entries.map((p) => ({
 	id: p.id,
 	tags: p.data.tags.map(tagSlug),
