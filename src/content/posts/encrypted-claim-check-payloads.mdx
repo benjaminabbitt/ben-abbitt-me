@@ -1,174 +1,80 @@
 ---
-title: "Forgetting in an Append-Only World: Crypto-Shredding Event Payloads"
-description: "A GDPR erasure request meets an event-sourced CQRS system. Claim-check payloads, per-aggregate keys, a keyed digest, crypto systems you can swap without rewriting a single event, and a read path that never lets real data loss pass for erasure."
+title: "Your Event Store Can't Delete Anything. The GDPR Says It Must."
+description: "How to erase personal data from an append-only event store without rewriting history: encrypted claim-check payloads, per-aggregate keys you can destroy, a read path that never mistakes data loss for deletion, and crypto you can swap without touching a single event."
 publishDate: "2026-12-08"
 tags: ["software-architecture", "patterns", "event-sourcing", "cqrs", "gdpr", "privacy", "security"]
 marginalia: "People have a right to be deleted, and an event store is built never to delete anything. You can have both: keep sensitive data out of the event, encrypt it under a per-aggregate key, and destroy the key when the person asks to be forgotten."
 visibility: draft
 ---
 
-A customer emails support: delete everything you have on me. Under the GDPR that is a request under Article 17, the right to erasure, and the clock starts when it arrives.<sup>[1](#ref-gdpr)</sup> Article 12(3) gives you one month to act on it, extendable by two further months for complex or numerous requests, provided you tell the person within the first month and say why.<sup>[1](#ref-gdpr)</sup> (The UK has since moved its version of the deadline into a new Article 12A.<sup>[2](#ref-uk-12a)</sup>)
+If your event-sourced system stores personal data, you already have a deletion problem. Nobody has asked you to delete anything yet.
 
-In a CRUD system this request is unpleasant but tractable. Find the rows, delete them, chase the copies. In an event-sourced CQRS system it runs straight into the founding assumption. The event store is append-only. Events are facts, facts do not change, and every projection, snapshot, and audit trail depends on that. The customer's name is in a `CustomerRegistered` event from three years ago. Their address is in six `ShippingAddressChanged` events. All of it has been replayed into read models, copied into a search index, snapshotted, backed up nightly, and exported to the data warehouse.
+When someone invokes the right to erasure under the GDPR, you have one month to act.<sup>[1](#ref-gdpr)</sup> Your event store is built on the promise that nothing is ever deleted. Ignoring the request is not an option: infringing a data subject's rights carries fines of up to €20 million or 4% of worldwide annual turnover, whichever is higher.<sup>[1](#ref-gdpr)</sup>
 
-You cannot rewrite history without breaking the guarantee that makes the system worth building. You also cannot keep the data.
+The standard fix, crypto-shredding, fits in one sentence: encrypt each person's data under its own key, and destroy the key when they ask to be forgotten. This post is about what that sentence leaves out, which is where real systems fail.
 
-GDPR is the version of this story most people hit first, but not the only one. The same shape shows up with health records, where the HIPAA Security Rule requires policies for the final disposition of electronic protected health information.<sup>[3](#ref-hipaa)</sup> It shows up with cardholder data, where PCI DSS requirement 3.2.1 limits how long account data may be kept and requires anything past its retention period to be securely deleted or rendered unrecoverable.<sup>[4](#ref-pci)</sup> It shows up with the CCPA's right to delete,<sup>[5](#ref-ccpa)</sup> with a contract that ends with a duty to destroy the customer's data, and with a retention schedule that says records of a given kind live seven years and then go. Whenever sensitive data has a shorter legal life than the log it is written to, you have the same problem.
+- **Data loss that looks like deletion.** A naive reader treats every unreadable payload as "shredded." Then an S3 outage, a botched migration, or a lost key shows up as a batch of routine erasures. Under the GDPR it may be a reportable breach.
+- **Hashes that outlive the key.** A salted hash of a birth year or a consent flag can be reversed by guessing. If your events carry one, destroying the key erased nothing.
+- **Crypto with an expiry date.** NIST has scheduled the retirement of today's public-key algorithms, starting after 2030.<sup>[2](#ref-nist-8547)</sup> If the ciphertext lives inside immutable events, you can neither re-encrypt it nor retire the old algorithm.
+- **Copies you forgot about.** Read models, snapshots, search indexes, backups, and warehouse exports all hold data the event store no longer controls.
 
-## The Known Answer, and Why It Is Not Enough
+## The Design in Five Lines
 
-The established pattern has two parts, both with standard names.
+1. Events don't carry sensitive payloads. They carry a claim check, a URI to an encrypted blob, plus a keyed digest of the plaintext.
+2. Each aggregate has its own encryption key and digest key. Erasure destroys both and leaves a tombstone. The log is never rewritten.
+3. Readers return `Shredded` only when a tombstone says so. Every other unreadable state is a loud, named error.
+4. Ciphers, keys, and storage backends can all be swapped without touching a single event.
+5. A shred event flows through the normal pipeline, so every read model, cache, and index purges its copies.
 
-**Forgettable payloads.** Keep personal data out of the event body. Store it in a separate store you can delete from, and have the event refer to it. Mathias Verraes named this in his series of event-sourcing patterns.<sup>[6](#ref-verraes-fp)</sup> The mechanism looks like the **Claim Check** pattern from Hohpe and Woolf's *Enterprise Integration Patterns*, which stores a message's data in a persistent store and passes a key in its place to keep messages small.<sup>[7](#ref-eip)</sup> Verraes argues they are different patterns anyway, because the intent differs: Claim Check is about message size, and Forgettable Payloads is about being able to delete information without touching the event store.<sup>[8](#ref-verraes-impl)</sup> The design below uses both names deliberately. The reference in the event is a claim check, and the reason it exists is to make the payload forgettable.
+This is the payload half of the design for [Angzarr](https://angzarr.io) ([GitHub](https://github.com/angzarr-io/angzarr)), a CQRS and event-sourcing framework.
 
-**Crypto-shredding.** Encrypt sensitive data under a key, and when the data has to go, delete the key. Verraes describes this as the next pattern in the same series.<sup>[9](#ref-verraes-cs)</sup> The ciphertext can stay in the log and in every backup, and without the key it is noise.
+> **Angzarr is being rewritten.** At the time of writing, Angzarr is mid-rewrite. This is a design. Names and APIs may differ from any release, and open decisions are marked as open.
 
-Together they let the log stay immutable while the data inside it becomes unrecoverable.
+> **Not legal advice.** Whether crypto-shredding satisfies an erasure obligation is a question for your counsel. Verraes raises it in his crypto-shredding post and does not treat it as settled.<sup>[3](#ref-verraes-cs)</sup> This post is about making the mechanism do what it claims.
 
-A recent [r/softwarearchitecture thread](https://www.reddit.com/r/softwarearchitecture/comments/1yezni2/what_is_the_most_difficult_problem_you_solved_in/) asked for the hardest problem people had solved in a distributed architecture. [u/Secret-Wind-1](https://www.reddit.com/user/Secret-Wind-1/) listed, among others, "the way of 'removing' personal data from event-stores." Someone replied with the textbook answer: encrypt the personal data, keep the keys separately, delete them when needed. Secret-Wind-1's response was short: "That's why I wrote 'removing' in quotes."<sup>[10](#ref-reddit)</sup>
+## Why Event Sourcing Makes This Hard
 
-The quotes are the point. Nothing is removed. The bytes stay where they were, and what changes is whether anyone can read them. That is a weaker and more specific claim than deletion, and a system built on it has to be precise about which unreadable bytes are erased and which are just lost.
+A customer emails support: delete everything you have on me. In a CRUD system you find the rows, delete them, and chase the copies. In an event-sourced system the customer's name is in a `CustomerRegistered` event from three years ago, and their address is in six `ShippingAddressChanged` events. All of it has been replayed into read models, indexed, snapshotted, backed up nightly, and exported to the warehouse. Events are facts, every projection and audit trail depends on them never changing, and you cannot rewrite them without breaking the guarantee that makes the system worth building.
 
-The idea fits in a paragraph. Building it takes much more, and the mistakes are quiet ones. The worst is a reader that treats every unreadable payload as "probably shredded." That reader will one day report real data loss as a routine deletion, and no one will notice until an auditor or a customer does.
+GDPR is the version most people hit first, but not the only one. The HIPAA Security Rule requires policies for the final disposition of electronic health information.<sup>[4](#ref-hipaa)</sup> PCI DSS 3.2.1 requires cardholder data past its retention period to be securely deleted or rendered unrecoverable.<sup>[5](#ref-pci)</sup> The CCPA has its own right to delete.<sup>[6](#ref-ccpa)</sup> Contracts end with destruction clauses, and retention schedules say records live seven years and then go. Whenever sensitive data has a shorter legal life than the log it is written to, you have this problem.
 
-This post is the payload half of the design for [Angzarr](https://angzarr.io) ([GitHub](https://github.com/angzarr-io/angzarr)), a CQRS and event-sourcing framework: how payloads are stored, addressed, verified, rotated, and shredded.
+## The Known Answer and Its Gaps
 
-> **Angzarr is being rewritten.** At the time of writing, Angzarr is in the middle of a rewrite. What follows is a design. Names, fields, and APIs may differ from any released version, and several decisions are still open. I have marked those as open instead of pretending they are settled.
+Two established patterns cover the basics.
 
-> **Not legal advice.** Whether crypto-shredding satisfies an erasure obligation is a legal question, and the answer depends on your jurisdiction, your regulator, and the rest of your system. Verraes raises the same question in his crypto-shredding post and does not treat it as settled.<sup>[9](#ref-verraes-cs)</sup> This post is about building the mechanism so that it does what it claims. Talk to your counsel about whether that is enough.
+**Forgettable payloads.** Keep personal data out of the event, in a separate store you can delete from, and have the event refer to it. Mathias Verraes named the pattern.<sup>[7](#ref-verraes-fp)</sup> Mechanically it looks like the **Claim Check** pattern from *Enterprise Integration Patterns*, which stores a message's data elsewhere and passes a key in its place.<sup>[8](#ref-eip)</sup> Verraes argues they are different patterns because the intent differs: Claim Check keeps messages small, and Forgettable Payloads makes data deletable without touching the event store.<sup>[9](#ref-verraes-impl)</sup> This design uses both names on purpose. The reference is a claim check, and it exists so the payload can be forgotten.
 
-## Terms
+**Crypto-shredding.** Encrypt the data and delete the key when it has to go.<sup>[3](#ref-verraes-cs)</sup> The ciphertext stays in the log and every backup, and without the key it is noise.
 
-The design uses standard vocabulary where it exists. A few terms are Angzarr's own, and those are marked.
+On a recent [r/softwarearchitecture thread](https://www.reddit.com/r/softwarearchitecture/comments/1yezni2/what_is_the_most_difficult_problem_you_solved_in/) about the hardest problems in distributed systems, [u/Secret-Wind-1](https://www.reddit.com/user/Secret-Wind-1/) listed "the way of 'removing' personal data from event-stores." Someone replied with the textbook answer: encrypt it, keep the keys separately, delete them. Secret-Wind-1: "That's why I wrote 'removing' in quotes."<sup>[10](#ref-reddit)</sup>
 
-| Term | Meaning here |
-|------|--------------|
-| Aggregate | The DDD consistency boundary. Its ID is also the unit of shredding. |
-| Event store, stream | The append-only log of events, one stream per aggregate. |
-| Projection, read model | Query-side state derived by replaying events. |
-| Claim check | A reference in a message to a payload stored elsewhere (EIP). |
-| Forgettable payload | Personal data held outside the event so it can be erased (Verraes). |
-| Crypto-shredding | Erasure by destroying the decryption key. |
-| DEK | Data encryption key. Encrypts payloads. |
-| KEK | Key encryption key. Wraps DEKs in envelope encryption. |
-| AEAD, associated data | Authenticated encryption with associated data, and the extra authenticated but unencrypted input (GCM, ChaCha20-Poly1305). |
-| MAC, HMAC | Message authentication code; HMAC is the hash-based construction (RFC 2104). |
-| Tombstone | A record that says something was deleted on purpose. |
-| Confirmation-of-file attack | Guessing a plaintext and confirming it against a deterministic value derived from it. |
-| Blob address *(Angzarr)* | Opaque identifier locating one payload blob within a store. |
-| Payload digest *(Angzarr)* | The keyed digest (an HMAC) of a payload's plaintext, stored in the event. |
-| Store ID *(Angzarr)* | Logical name for a blob backend, resolved through configuration. |
+The quotes are the point. Nothing is removed. The bytes stay put, and what changes is whether anyone can read them. A system built on that has to know exactly which unreadable bytes are erased and which are just lost. The textbook answer doesn't say how to tell them apart, how to keep a hash from giving the data away, or what to do when the cipher itself has to change. The rest of this post does.
 
-## The Shape
+## How It Fits Together
 
-Payloads do not live in the event. They live out of line as encrypted blobs, and the event carries a claim check: a URI that says where the blob is, plus a payload digest.
+There are two records, kept apart on purpose.
 
-The address and the digest are two different things, kept apart on purpose:
+- **The event** lives in the immutable stream: `aggregate_id`, `event_id`, `sequence`, metadata, `claim_check_uri`, `payload_digest`, `digest_alg`.
+- **The blob** lives in a mutable store: `aggregate_id`, `address`, `key_version`, and the AEAD ciphertext with its nonce and tag.
 
-- **Address.** Locates the blob. It never changes, including when the blob is re-encrypted.
-- **Digest.** An HMAC of the payload plaintext under a per-aggregate key. It is an integrity check that does not depend on the encryption scheme, so payload integrity stays verifiable across algorithm changes, key rotations, and backend migrations.
+The claim-check URI carries an **address** that locates the blob. The address never changes, even when the blob is re-encrypted. The **digest** is an HMAC of the plaintext under a per-aggregate key, so it verifies the payload no matter which cipher protects it. A content hash could serve as both, and that is ordinary content-addressable storage. But a content hash leaks content, and it forces the question of whether the address changes when the encryption does. Keeping them separate lets each change for its own reasons.
 
-It is tempting to merge the two and use a content hash as the address, which is ordinary content-addressable storage. That works until the hash leaks content, or until the encryption changes and someone has to decide whether the address changes with it. Keeping them apart lets each change for its own reasons. Addressing can be random or content-derived. The digest is always computed and always verified.
+`key_version` sits on the blob, not the event. That one placement is why key rotation and cipher changes never touch the stream.
 
-When an aggregate's keys are destroyed, its payloads become unrecoverable and its digests can no longer be linked to content. Readers treat that as a normal state, not an error.
-
-## Two Keys per Aggregate
+Each aggregate has two keys, destroyed together:
 
 | Key | Purpose | Rotates? |
 |-----|---------|----------|
-| DEK | Encrypts and decrypts payload blobs | Yes, versioned |
-| Digest key (HMAC key) | Computes payload digests, and addresses in `DIGEST` mode | No, because digests live in immutable events |
+| DEK (data encryption key) | Encrypts payload blobs | Yes, versioned |
+| Digest key | Computes HMAC digests | No, because the digests live in immutable events |
 
-Both keys are shredded together.
+The key record has an explicit state: `ACTIVE`, or `SHREDDED`, a tombstone with a timestamp and no key material. That tombstone is what the whole design rests on.
 
-The key record carries an explicit state: `ACTIVE`, or `SHREDDED`, a tombstone with a timestamp and no key material. The tombstone is what separates "erased on purpose" from "missing." Without it, a lost key and a shredded key look the same, and the whole design rests on telling them apart.
+Where keys live is open. A KMS or a separate store with its own retention policy is preferred. Keys in the main event database are a trap, because every backup keeps them and shredding then erases nothing from the backups. Envelope encryption, wrapping each DEK under a key encryption key (KEK), is also undecided.
 
-Where the keys live is still open. The preferred answer is a KMS, or at least a separate store with its own retention policy. Keeping them in the main event database is the trap: every backup of that database retains the keys, so shredding erases nothing from the backups, and the backups are exactly where an erasure request tends to fall apart. If keys end up in the event database anyway, the design has to say plainly that backups must be expired or re-keyed before shredding counts. Envelope encryption, wrapping each per-aggregate DEK under a KEK so the store holds only wrapped keys, is also undecided.
+## The Read Path: Shredded Is Not an Error, Everything Else Is
 
-## The Payload Digest
-
-```
-digest = HMAC-SHA-256(digest_key[aggregate_id],
-                      len(aggregate_id) || aggregate_id ||
-                      len(event_id)     || event_id     ||
-                      payload_bytes)
-```
-
-The digest is stored in the event with an algorithm identifier, so new events can switch algorithms later. It is checked after decryption on every read, in both address modes, independently of the AEAD's own authentication tag. The tag says the ciphertext was not altered. The digest says the plaintext is the one this event refers to. Those are different claims, and the second catches a valid blob served in the wrong place.
-
-Each detail of that formula closes a specific hole.
-
-**HMAC, not a salted hash.** With `hash(salt || payload)` or `hash(payload || salt)` stored in the event, anyone who can read the event can mount a confirmation-of-file attack: guess a low-entropy payload, hash it, compare. The name comes from the convergent-encryption literature, where Tahoe-LAFS documented it in 2008, and the defense there is the same as here: mix a secret into the derivation.<sup>[12](#ref-tahoe)</sup> That keeps working after the encryption key is shredded, which defeats the point. If the payload is a consent flag, a birth year, or a diagnosis code from a short list, the plain hash gives the answer away. The secret-prefix form has the further problem of length extension. An HMAC needs the key,<sup>[11](#ref-rfc2104)</sup> and once the key is destroyed the digest is unlinkable.
-
-This matters for GDPR in particular. A value that lets someone confirm a guess about a person is arguably still personal data. A digest that outlives the key has to be useless without it.
-
-**Aggregate and event IDs in the input, length-prefixed.** Without them, identical payloads produce identical digests, and the equality is itself a leak ("these two customers gave the same answer"). Including the IDs also binds the digest to its event, so a blob moved to another event fails verification. Length-prefixing makes the encoding injective, so no two different (aggregate, event, payload) triples serialize to the same input. The cost is that identical payloads are never deduplicated. That cost is accepted.
-
-**The exact serialized bytes.** The digest covers the bytes that were encrypted and stored, not a re-serialization of the decoded message. Protobuf serialization is not canonical: the protobuf documentation says outright that serialized output is not stable across implementations or library versions, and that even deterministic serialization is not canonical.<sup>[13](#ref-protobuf)</sup> So decoding and re-encoding before verification can produce tamper failures where nothing was tampered with. Re-encryption under a new scheme must carry those bytes through unchanged.
-
-**Constant-time comparison.** As with any MAC.
-
-The trade-off is that the digest key cannot rotate, because the digests it produced sit in immutable events, and every reader that verifies needs a copy. If it leaks, an attacker can guess and confirm against that one aggregate's digests until the aggregate is shredded. The blast radius is one aggregate, which is the main argument for per-aggregate keys over a global one.
-
-## Address Modes
-
-| Mode | Address value | Use |
-|------|---------------|-----|
-| `RANDOM` (default) | 256-bit CSPRNG value | Leaks nothing about content; independent of the digest key |
-| `DIGEST` | Equal to the payload digest | Content-derived addressing where it is wanted |
-
-Readers treat the address as opaque in both modes. Only the writer knows which mode produced it, and readers never derive an address from content. That makes the mode a write-side policy instead of a protocol fork. Switching modes affects new blobs only, and existing addresses stay valid.
-
-`DIGEST` mode is content addressing with a keyed hash instead of a plain one, which is what keeps it from becoming a confirmation-of-file oracle.
-
-APIs and protobufs carry address and digest as separate fields even in `DIGEST` mode, where they hold the same value. The redundancy is deliberate: switching modes never changes a schema.
-
-The policy's granularity (per store, per aggregate type, or global) is open.
-
-## Claim-Check URIs
-
-Blob storage is pluggable: S3, GCS, the event database, another database, something else. Every claim check uses one URI scheme (RFC 3986 syntax<sup>[14](#ref-rfc3986)</sup>) with a logical store name in place of a physical location:
-
-```
-angzarr-blob://<store-id>/<aggregate_id>/<address>
-```
-
-`store-id` is a logical name like `primary` or `archive-eu`. Configuration resolves it to a backend adapter and its physical location: a bucket, a table, a connection. Each adapter maps the path to its own lookup, an object key for S3 or GCS, an `(aggregate_id, address)` primary key for a database table. The scheme is custom because databases have no standard URI for addressing a row, and an `s3://` URL would cover only one backend.
-
-The indirection exists because events are immutable. A URI that names a specific bucket pins the blob to that bucket forever. A URI that names a logical store lets you move the data, update the mapping, and leave every event alone. For GDPR this is more than tidiness: data residency requirements change, and `archive-eu` may need to move to a different region or provider without rewriting the log.
-
-Credentials, presigned URLs, and connection strings never go in a claim-check URI. They belong in adapter configuration. An event is the most widely replicated thing in the system, and a secret embedded in one is a secret in every consumer, every backup, and every replay.
-
-Still open: whether partial or gradual migrations need a per-blob location override (a small table mapping URI to current store), or whether remapping whole stores is enough. The address encoding, hex or base64url, is also undecided, though it will be fixed-length either way.
-
-## Storage Layout
-
-The event, immutable and in the stream, holds `aggregate_id`, `event_id`, `sequence`, event metadata, `claim_check_uri`, `payload_digest`, and `digest_alg`.
-
-The blob record, mutable and in whatever backend the store ID resolves to, holds `aggregate_id`, `address`, `key_version`, and the ciphertext with its nonce and authentication tag.
-
-`key_version` sits on the blob, not on the event. That one placement is why key rotation never touches the event stream.
-
-The AEAD is open: AES-256-GCM<sup>[15](#ref-gcm)</sup> or XChaCha20-Poly1305.<sup>[16](#ref-xchacha)</sup> XChaCha20's 192-bit nonce makes random nonces safe under a long-lived key. It is also an expired IETF draft rather than an RFC, though libsodium, Tink, and Go's x/crypto all implement it. Either way, following the AEAD interface in RFC 5116,<sup>[17](#ref-rfc5116)</sup> `aggregate_id` and `address` go in as associated data, so a blob swapped into another aggregate or another address fails authentication.
-
-Event metadata deserves a warning of its own. Forgettable payloads only help if the personal data is actually in the payload. A customer email in an event header, a stream name, or a correlation ID is outside the blob and survives the shred. Keeping identifying data out of metadata is a modeling rule, and no storage mechanism enforces it for you.
-
-## Write Path
-
-1. Serialize the payload to bytes.
-2. Compute the digest.
-3. Choose the address: 256 random bits in `RANDOM` mode, the digest in `DIGEST` mode.
-4. Encrypt the bytes under the current DEK version.
-5. Build the claim-check URI from the target store ID, aggregate ID, and address.
-6. Store the blob, then append the event.
-
-The event append is the commit point. If the process dies between the two writes, the worst case is an orphan blob that nothing references. When the blob backend is the event database itself, both writes can share a transaction. When it is S3 plus a database they cannot, so orphans need a garbage-collection sweep. The sweep policy is open.
-
-The order matters. Writing the event first would make the worst case an event that points at nothing, which is exactly the failure the read path is built to report loudly.
-
-## Read Path: Shredded Is Not an Error, Everything Else Is
-
-This is the part that matters most. The reader returns a typed outcome and never collapses failure into "nothing here, carry on."
+This is the most important part. The reader returns a typed outcome and never collapses a failure into "nothing here, carry on."
 
 | Condition | Outcome | Behavior |
 |-----------|---------|----------|
@@ -179,151 +85,171 @@ This is the part that matters most. The reader returns a typed outcome and never
 | Key `ACTIVE`, decrypts, digest mismatch | `Error(IntegrityFailed)` | Fail loudly: tampering, wrong blob, or serialization drift |
 | Key record absent | `Error(KeyMissing)` | Fail loudly: never treat as shredded |
 | Store ID not configured | `Error(UnknownStore)` | Fail loudly: configuration error |
-| Backend unreachable or timing out | `Error(StoreUnavailable)` | Retryable; never treat as missing or shredded |
+| Backend unreachable or timing out | `Error(StoreUnavailable)` | Retryable; never missing or shredded |
 
-Only `Shredded` degrades silently, and only because a tombstone says so. Every other unreadable state is an error with its own name.
+The tempting shortcut is "can't read it, so it must have been erased." Nothing ever crashes, and a misconfigured store, a bucket lifecycle rule, or an S3 outage all show up as quiet deletions. Under the GDPR, a security failure that leads to accidental loss of personal data is a personal data breach. The controller must document it and must notify the regulator within 72 hours unless it is unlikely to put people at risk.<sup>[1](#ref-gdpr)</sup> Mistaking loss for erasure turns a reportable incident into a silent one.
 
-The tempting shortcut is to treat "can't read it" as "must have been erased." It makes the system look robust, because nothing ever crashes on a missing payload. It also means a misconfigured store, a botched migration, a bucket lifecycle rule, or an S3 outage all show up as a wave of quiet deletions. Under the GDPR, a security failure that leads to accidental loss or destruction of personal data is a personal data breach (Article 4(12)). The controller must document it, and must notify the supervisory authority within 72 hours unless it is unlikely to result in a risk to people (Article 33).<sup>[1](#ref-gdpr)</sup> So mistaking data loss for erasure is not a cosmetic problem. Each row in that table exists so that one of those failures cannot pass for erasure.
-
-`KeyMissing` deserves its own mention. A key record that is absent, with no tombstone, is not a shred. Shredding writes a tombstone. Absence means something removed the record without going through the shred path, or the key store is pointed at the wrong place. Both are incidents.
-
-## Key Rotation
-
-Per aggregate:
-
-1. Create DEK version N+1.
-2. For each blob under version N: decrypt, verify the digest from the referencing event, re-encrypt the identical bytes under N+1.
-3. Replace ciphertext and `key_version` atomically per blob, as a single-row update or a compare-and-swap on `key_version`. A crash mid-rotation must leave every blob readable under exactly one recorded version.
-4. Once no blob references version N, destroy it.
-
-Events, addresses, and digests are untouched. Addresses stay valid because re-encryption rewrites ciphertext in place. Digests stay valid because they cover plaintext and the digest key does not rotate.
-
-The same procedure handles a change of cipher, which is the next section.
+`KeyMissing` is not a shred either. Shredding writes a tombstone. A key record that is simply gone means something bypassed the shred path, or the key store is pointed at the wrong place. Both are incidents.
 
 ## Swapping the Crypto Without Touching the Log
 
-Every cryptographic choice in this post will be wrong eventually. An algorithm gets deprecated, a library drops support, a KMS is replaced, a customer's compliance regime wants a different suite, or a quantum computer makes a whole family of algorithms obsolete. That last one has a schedule now. NIST IR 8547, *Transition to Post-Quantum Cryptography Standards*, final as of October 2026, sets out the retirement of quantum-vulnerable public-key algorithms.<sup>[18](#ref-nist-8547)</sup> Coverage of the final text reports deprecation after 2030 and disallowance after 2035 under NIST standards, with P-256 now on the same 2030 date as RSA-2048.<sup>[19](#ref-csa-8547)</sup> int08h has already written [P-256's obituary](https://www.int08h.com/post/p-256-obituary/), which is satire, and which closes: "In lieu of flowers, the family asks that you rotate your keys."<sup>[20](#ref-int08h)</sup>
+Every cryptographic choice in this post will be wrong eventually. Algorithms get deprecated, libraries drop support, KMS vendors change, and compliance regimes demand different suites. Quantum computing has a schedule now. NIST IR 8547, final as of October 2026, sets out the retirement of quantum-vulnerable public-key algorithms.<sup>[2](#ref-nist-8547)</sup> Coverage of the final text reports deprecation after 2030 and disallowance after 2035, with P-256 on the same 2030 date as RSA-2048.<sup>[11](#ref-csa-8547)</sup> int08h has already published [P-256's obituary](https://www.int08h.com/post/p-256-obituary/) (satire), which closes: "In lieu of flowers, the family asks that you rotate your keys."<sup>[12](#ref-int08h)</sup>
 
-Being able to make those changes without rebuilding the system is what NIST calls crypto agility.<sup>[21](#ref-nist-cswp39)</sup> An event store is the worst place to lack it. The data is meant to last forever, and the events cannot be rewritten.
+NIST calls the ability to make those changes crypto agility.<sup>[13](#ref-nist-cswp39)</sup> An event store is the worst place to lack it. If the ciphertext lives inside the event, a cipher change leaves two bad options. You can rewrite the events, and lose immutability along with every hash, signature, and downstream copy that depended on them. Or you can keep the old cipher forever, so your erasure guarantee for every past customer rests on an algorithm you have already stopped trusting.
 
-This is the failure mode of the obvious design, where the ciphertext lives inside the event. Changing the cipher then leaves two options, and both are bad. Rewrite the events, and immutability is gone, along with every hash, signature, and downstream copy that depended on those bytes. Or leave old events under the old cipher forever, and the deprecated algorithm can never be retired. Your erasure guarantee for every past customer then depends on an algorithm you have already decided not to trust.
-
-Swapping crypto systems is one of the main reasons the design separates the layers that usually get welded together:
+This design puts everything that has to change in a mutable layer:
 
 | Layer | Where it lives | Can it change? | How |
 |-------|----------------|----------------|-----|
 | Event: URI, digest, `digest_alg` | Immutable stream | Never | Not needed |
-| Address | Inside the URI | Never | Not needed |
-| Ciphertext and `key_version` | Mutable blob record | Yes | Re-encrypt in place, per blob |
-| Key wrapping and key store | KMS or key store | Yes | Re-wrap or migrate keys |
-| Digest algorithm | Per event, via `digest_alg` | For new events | New events use the new MAC |
+| Ciphertext and `key_version` | Mutable blob record | Yes | Re-encrypt in place |
+| Key wrapping, key store | KMS or key store | Yes | Re-wrap or migrate keys |
+| Digest algorithm | Per event, via `digest_alg` | New events only | New events use the new MAC |
 
-Everything that has to change lives in a mutable layer. Nothing that lives in the immutable layer depends on the cipher.
+**Swapping the payload cipher, or rotating a key, is one procedure.** The algorithm is a property of the key version, so a cipher change is a rotation in which version N+1 uses a new algorithm.
 
-### Swapping the payload cipher
+1. Deploy readers that understand both versions.
+2. Switch writers to N+1.
+3. In the background, for each blob under N: decrypt, verify the plaintext against the event's digest, re-encrypt the identical bytes under N+1, and compare-and-swap the blob on `key_version`.
+4. When no blob references N, destroy it and drop the old algorithm from the readers.
 
-A cipher change, say AES-256-GCM to XChaCha20-Poly1305 or to an AEAD that does not exist yet, is a key rotation in which version N+1 uses a different algorithm. The algorithm is a property of the key version.
+Every blob is readable under exactly one recorded version at all times, so a crash mid-migration loses nothing. The digest is checked against plaintext on the way through, so a bug that truncates or re-serializes a payload fails as `IntegrityFailed` and is not written back. No event changes, so consumers and auditors see nothing happen.
 
-1. Deploy readers that understand both the old and new algorithms.
-2. Switch writers to the new key version. New blobs use the new cipher.
-3. Re-encrypt existing blobs in the background. Decrypt under N, verify the plaintext against the event's digest, encrypt the identical bytes under N+1, and compare-and-swap the blob.
-4. When no blob references an old-algorithm key version, destroy those versions and remove the old algorithm from the readers.
+**Swapping the key layer** is cheaper still. With envelope encryption, changing the KEK or moving to another KMS means re-wrapping one small key record per aggregate, and no payload is touched. That is also where the quantum exposure sits. The payloads are under a symmetric cipher, and NIST expects AES-128, -192, and -256 to remain safe.<sup>[14](#ref-nist-pqc-faq)</sup> The quantum-vulnerable public-key algorithms appear around the keys, in transport, export, and TLS to the KMS, so replacing them is a key-layer change.
 
-The data stays safe at every step. Each blob is readable under exactly one recorded version at all times, so a crash mid-migration loses nothing. The digest is checked against plaintext before and after, so a migration bug that truncates, re-serializes, or mixes up a payload fails as `IntegrityFailed` and does not get quietly written back. No event changes, so projections, consumers, and auditors see nothing happen. Retiring the algorithm from the readers is the last step, and after it any blob still using the old algorithm fails loudly instead of being read.
+**The digest algorithm** is the one thing that cannot migrate, because old digests sit in immutable events. `digest_alg` lets new events use a new MAC. That is why the digest is the most conservative choice in the design. HMAC's security rests on its compression function behaving as a pseudorandom function, not on collision resistance,<sup>[15](#ref-bellare-hmac)</sup> so the collision attacks that retired MD5 and SHA-1 do not carry over the same way.
 
-### Swapping key wrapping and key storage
+**What swapping cannot fix:** copies that already exist. Backups, replicas, and anything exfiltrated stay under the old cipher. NIST names this threat "harvest now, decrypt later."<sup>[2](#ref-nist-8547)</sup> A shred is only as permanent as the cipher on every remaining copy. Use a strong symmetric cipher, and put blob-store backups on an expiry schedule, the same discipline key backups need.
 
-If the per-aggregate DEKs are wrapped under a KEK (still open, see above), changing the KEK or moving to a different KMS means unwrapping and re-wrapping a small key record per aggregate. Payloads are untouched. This is the main operational argument for envelope encryption: changes in the key layer cost a key per aggregate, not a blob per event.
+## Shredding and the Copies Downstream
 
-The key layer is also where the quantum exposure sits. The payloads are under a symmetric AEAD, and NIST's post-quantum guidance expects AES-128, AES-192, and AES-256 to remain safe.<sup>[22](#ref-nist-pqc-faq)</sup> The quantum-vulnerable public-key algorithms show up around the keys: in transport to readers, in wrapping keys for export between stores, in the TLS session to the KMS. Swapping them is a key-layer change, and it never reaches the log.
+1. Mark the key record `SHREDDED` and destroy every DEK version and the digest key.
+2. Emit a shred event through the normal pipeline. It carries the aggregate ID, a timestamp, and a reason code, never content.
+3. Every projection, snapshot store, cache, and search index purges what it derived from that aggregate.
+4. Shred handlers are idempotent, because replays will deliver the event again.
+5. Optionally delete the ciphertext. Once the keys are gone this is storage cleanup, not security.
 
-### Swapping the digest algorithm
+Step 3 is where most crypto-shredding designs leak. In CQRS the read side holds denormalized plaintext copies by design, so the write side forgetting is not enough. Routing the shred through the event pipeline means every consumer that saw the data also receives the instruction to forget it. The shred event doubles as the audit record: it proves the erasure happened, and when, without keeping what was erased.
 
-The digest is the one piece that cannot be migrated. Old digests sit in immutable events, and the digest key does not rotate. `digest_alg` lets new events use a new MAC, while old events keep the one they were written with.
-
-That is why the digest is the most conservative choice in the design. HMAC's security rests on its compression function behaving as a pseudorandom function, not on collision resistance.<sup>[23](#ref-bellare-hmac)</sup> The collision attacks that retired MD5 and SHA-1 for signatures did not carry over to HMAC the same way. HMAC-SHA-256 is a choice you can expect to live with for as long as the events do.
-
-### What swapping cannot fix
-
-Re-encrypting a live blob does not reach copies that already exist: backups of the blob store, replicas, anything exfiltrated. Those copies stay under the old algorithm. NIST names the threat model for exactly this situation, "harvest now, decrypt later," and recommends prioritizing migration for data that has to stay secret for a long time.<sup>[18](#ref-nist-8547)</sup>
-
-For crypto-shredding the consequence is direct. A shred is only as permanent as the cipher protecting every remaining copy of the ciphertext. If that cipher falls, the erasure is undone for whoever kept a copy. Two things limit the damage. A strong symmetric cipher on the payloads keeps the risk low. And blob-store backups need to expire on a schedule, the same discipline that key backups need. A backup that outlives the cipher it was written under is still an open liability.
-
-## Shredding
-
-1. Mark the key record `SHREDDED` and destroy all key material: every DEK version and the digest key.
-2. Emit a shred event through the normal event pipeline. It carries the aggregate ID, a timestamp, and a reason code. It never carries content.
-3. Every projection, snapshot store, cache, and search index handles the shred event by purging what it derived from that aggregate.
-4. Shred handlers are idempotent, because they will see the event again on every replay.
-5. Optionally delete the ciphertext blobs. Once the keys are gone this is storage cleanup, not a security step.
-
-Step 3 is where most crypto-shredding designs leak. The encrypted payload is safe. The plaintext copy in a read model, a snapshot, or a search index is not. In CQRS terms, the write side forgetting is not enough: the read side holds denormalized copies by design. Routing the shred through the same pipeline as every other event means any consumer that can see an aggregate's data also receives the instruction to forget it.
-
-The shred event is also the audit record. It shows that the erasure happened and when, without retaining what was erased, which is the record you want when someone later asks whether the request was honored.
-
-The remaining gap, and the biggest open item, is everything outside the event stream: exports, data warehouses, third-party processors. None of them see the shred event. The plan is a registry of those sinks with a defined purge procedure for each. That registry overlaps with the records of processing activities that GDPR Article 30 already requires, which include the recipients personal data is disclosed to.<sup>[1](#ref-gdpr)</sup> It is easy to describe and hard to keep complete.
-
-## The Tests Are the Spec
-
-The acceptance tests state what the design promises more precisely than the prose does:
-
-- **Round trip.** Write, read, payload matches.
-- **Rotation.** After rotating, every old address resolves and decrypts under the new version. A crash injected mid-rotation leaves every blob readable.
-- **Shred.** After shredding, reads return `Shredded`, and projections rebuilt from replay contain nothing for that aggregate.
-- **Integrity.** Flip a ciphertext byte, swap blobs between aggregates, delete a blob under an active key: each yields its own distinct error, and none yields `Shredded`.
-- **Address modes.** `RANDOM` and `DIGEST` round-trip through the same reader code, and switching the policy mid-stream leaves earlier events readable.
-- **Digest independence.** Re-encrypt a blob under a different algorithm and the digest still verifies. Swap two blobs within one aggregate that share a DEK and the digest catches it.
-- **Equality.** Two identical payloads in one aggregate produce different digests.
-- **Backends.** Round-trip, rotation, and shred tests pass against every adapter, at minimum the event database and one object store.
-- **Migration.** Move a store's blobs to another backend, remap the store ID, and every existing URI still resolves with no event rewritten.
-- **Outage.** An unreachable backend yields `StoreUnavailable`, never `MissingBlob` or `Shredded`.
-- **Confirmation resistance.** With the digest key destroyed, neither a digest nor a `DIGEST`-mode address can be confirmed against a guessed plaintext. The test checks that the digest function requires the key and that no plain-hash fallback exists anywhere.
-
-Round trips pass in almost any design. The integrity and outage tests are the ones that matter, because they prove that every way the system can break produces something other than a quiet `Shredded`.
+Two gaps remain. **Event metadata** sits outside the blob: a customer email in a header, a stream name, or a correlation ID survives the shred, and keeping identifiers out of metadata is a modeling rule no storage layer can enforce. **Sinks outside the stream**, such as exports, warehouses, and third-party processors, never see the shred event. The plan is a registry of those sinks with a purge procedure for each. It overlaps with the records of processing GDPR Article 30 already requires, which list recipients of the data.<sup>[1](#ref-gdpr)</sup>
 
 ## Back to the Email
 
-Run the erasure request through the design.
+The customer's key record goes to `SHREDDED`, and their keys are destroyed. A shred event goes out, and the read models, caches, and search index purge their copies. The sink registry triggers purges in the warehouse and two processors. Every event is still in the stream, in order, with a claim check that resolves to `Shredded` and a digest nobody can link to anything. Backups hold ciphertext with no key.
 
-The customer's aggregate ID is looked up. Its key record goes to `SHREDDED`, and the DEKs and digest key are destroyed. A shred event goes out, and the read models, snapshots, caches, and search index purge what they held. Every event in the stream is still there, in order, with its sequence number, its claim-check URI, and a digest that no one can link to anything. Replays produce tombstones where the payloads were. Backups hold ciphertext with no key, provided the keys were never in those backups. The sink registry lists the warehouse export and the two third-party processors, and each gets its purge.
+The log is still append-only, and the history is intact. The person is gone from it.
 
-The log is still append-only and the history is intact. The person has been removed from it.
+## Design Details
+
+### The payload digest
+
+```
+digest = HMAC-SHA-256(digest_key[aggregate_id],
+                      len(aggregate_id) || aggregate_id ||
+                      len(event_id)     || event_id     ||
+                      payload_bytes)
+```
+
+It is checked on every read, after decryption and independently of the AEAD tag. The tag says the ciphertext wasn't altered. The digest says this is the plaintext this event refers to, which catches a valid blob served in the wrong place. Each part of the formula closes a hole:
+
+- **HMAC, not a salted hash.** With `hash(salt || payload)` in the event, anyone can guess a low-entropy payload, hash it, and compare, even after the encryption key is gone. This is a confirmation-of-file attack, documented by Tahoe-LAFS in 2008 for convergent encryption, and the defense is the same: mix a secret into the derivation.<sup>[16](#ref-tahoe)</sup> An HMAC needs the key,<sup>[17](#ref-rfc2104)</sup> and once the key is destroyed the digest is unlinkable. The secret-prefix form, `hash(key || payload)`, is also vulnerable to length extension.
+- **Aggregate and event IDs, length-prefixed.** Without them, identical payloads produce identical digests ("these two customers gave the same answer"). The IDs also bind the digest to its event. Length prefixes make the encoding unambiguous. The cost is no deduplication, and that cost is accepted.
+- **The exact stored bytes.** Protobuf serialization is not canonical, even in deterministic mode,<sup>[18](#ref-protobuf)</sup> so re-encoding before verification produces false tamper failures. Re-encryption must carry those bytes through unchanged.
+- **Constant-time comparison**, as with any MAC.
+
+The trade-off: the digest key cannot rotate, and every verifying reader holds it. A leak allows guess-and-confirm against one aggregate until that aggregate is shredded. The blast radius of one aggregate is the main argument for per-aggregate keys.
+
+### Address modes
+
+| Mode | Address | Use |
+|------|---------|-----|
+| `RANDOM` (default) | 256-bit CSPRNG value | Leaks nothing; independent of the digest key |
+| `DIGEST` | Equal to the payload digest | Content addressing with a keyed hash, so not a confirmation oracle |
+
+Readers treat the address as opaque and never derive it from content, so the mode is a write-side policy. Switching modes affects new blobs only. Address and digest are separate fields even when they are equal, so a mode switch never changes a schema. Policy granularity (per store, per aggregate type, or global) is open.
+
+### Claim-check URIs
+
+```
+angzarr-blob://<store-id>/<aggregate_id>/<address>
+```
+
+The URI follows RFC 3986 syntax.<sup>[19](#ref-rfc3986)</sup> `store-id` is a logical name like `primary` or `archive-eu`, resolved by configuration to an adapter: an S3 or GCS bucket, or a database table keyed by `(aggregate_id, address)`. Events are immutable, so a URI that named a physical bucket would pin the blob there forever. A logical name lets you move data, for example to meet changing residency rules, by remapping the store with no event rewritten. Credentials and presigned URLs never go in the URI. An event is the most widely replicated thing in the system. Open: per-blob location overrides for gradual migrations, and hex versus base64url for the address.
+
+### Encryption
+
+The AEAD is open: AES-256-GCM<sup>[20](#ref-gcm)</sup> or XChaCha20-Poly1305.<sup>[21](#ref-xchacha)</sup> XChaCha20's 192-bit nonce makes random nonces safe under a long-lived key, but it was never published as an RFC; its IETF draft expired. Even so, libsodium, Tink, and Go's x/crypto all implement it. Either way, `aggregate_id` and `address` go in as associated data,<sup>[22](#ref-rfc5116)</sup> so a blob swapped into another aggregate or address fails authentication.
+
+### Write path
+
+Serialize, compute the digest, choose the address, encrypt under the current DEK version, build the URI, store the blob, then append the event. The event append is the commit point, so the worst case is an orphan blob, never an event pointing at nothing. If the blobs live in the event database, both writes share a transaction. Across backends they can't, so orphans need a garbage-collection sweep, whose policy is open.
+
+## The Tests Are the Spec
+
+- **Round trip.** Write, read, payload matches.
+- **Rotation.** Every old address still resolves under the new version. A crash mid-rotation leaves every blob readable.
+- **Shred.** Reads return `Shredded`, and projections rebuilt from replay contain nothing for that aggregate.
+- **Integrity.** Flip a ciphertext byte, swap blobs between aggregates, delete a blob under an active key: each yields its own distinct error, and none yields `Shredded`.
+- **Address modes.** `RANDOM` and `DIGEST` round-trip through the same reader. Switching mid-stream leaves earlier events readable.
+- **Digest independence.** Re-encrypt under a different algorithm and the digest still verifies. Swap two blobs within one aggregate and the digest catches it.
+- **Equality.** Identical payloads in one aggregate produce different digests.
+- **Backends.** Round-trip, rotation, and shred pass against every adapter.
+- **Migration.** Remap a store to a new backend, and every existing URI resolves with no event rewritten.
+- **Outage.** An unreachable backend yields `StoreUnavailable`, never `MissingBlob` or `Shredded`.
+- **Confirmation resistance.** With the digest key destroyed, no digest or `DIGEST`-mode address can be confirmed against a guess, and no plain-hash fallback exists.
+
+Round trips pass in almost any design. The integrity and outage tests are the ones that prove every way the system can break produces something other than a quiet `Shredded`.
 
 ## Still Open
 
-- Key storage: KMS or a separate store (preferred) versus the event database with documented backup handling.
-- Envelope encryption of per-aggregate DEKs under a KEK.
-- AEAD choice: AES-256-GCM or XChaCha20-Poly1305.
-- Address encoding: hex or base64url.
-- Address-mode policy granularity: per store, per aggregate type, or global.
+- Key storage: KMS or separate store (preferred) versus the event database with documented backup handling.
+- Envelope encryption of DEKs under a KEK.
+- AEAD: AES-256-GCM or XChaCha20-Poly1305.
+- Address encoding and address-mode policy granularity.
 - Per-blob location overrides for partial migrations.
-- Orphan-blob garbage-collection policy.
-- Purging sinks that live outside the event stream.
+- Orphan-blob garbage collection.
+- Purging sinks outside the event stream.
 
 None of these change the core. An address only locates a blob, and a digest only verifies it. Keys carry an explicit state. An unreadable payload counts as erased only when a tombstone says so.
 
+## Glossary
+
+| Term | Meaning here |
+|------|--------------|
+| Aggregate | The DDD consistency boundary, and the unit of shredding. |
+| Projection, read model | Query-side state derived by replaying events. |
+| Claim check | A reference in a message to a payload stored elsewhere (EIP). |
+| Forgettable payload | Personal data held outside the event so it can be erased (Verraes). |
+| Crypto-shredding | Erasure by destroying the decryption key. |
+| DEK, KEK | Data encryption key; key encryption key, which wraps DEKs in envelope encryption. |
+| AEAD | Authenticated encryption with associated data, such as AES-GCM or ChaCha20-Poly1305. |
+| HMAC | Hash-based message authentication code (RFC 2104). |
+| Tombstone | A record that says something was deleted on purpose. |
+| Confirmation-of-file attack | Confirming a guessed plaintext against a deterministic value derived from it. |
+| Address, payload digest, store ID *(Angzarr)* | Blob locator; HMAC of the plaintext stored in the event; logical name for a blob backend. |
+
 ## References
 
-1. <span id="ref-gdpr"></span>[Regulation (EU) 2016/679 (General Data Protection Regulation)](https://eur-lex.europa.eu/eli/reg/2016/679/oj), EUR-Lex. Articles cited: 4(12) definition of a personal data breach; 12(3) time limits for responding to requests; 17 right to erasure; 30 records of processing activities; 33 notification of a personal data breach.
-2. <span id="ref-uk-12a"></span>[UK GDPR Article 12](https://www.legislation.gov.uk/eur/2016/679/article/12), legislation.gov.uk, as amended by the Data (Use and Access) Act 2025, which moves the time limit into Article 12A.
-3. <span id="ref-hipaa"></span>[45 CFR § 164.310(d)(2)(i), Disposal](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-C/section-164.310), HIPAA Security Rule, eCFR.
-4. <span id="ref-pci"></span>PCI Security Standards Council, *PCI DSS v4.0.1: Requirements and Testing Procedures*, Requirement 3.2.1, June 2024. [Document library](https://www.pcisecuritystandards.org/document_library/).
-5. <span id="ref-ccpa"></span>[California Civil Code § 1798.105, Consumers' Right to Delete Personal Information](https://cppa.ca.gov/regulations/pdf/20260101_ccpa_statute.pdf), California Privacy Protection Agency compilation of the CCPA statute.
-6. <span id="ref-verraes-fp"></span>Mathias Verraes, ["Eventsourcing Patterns: Forgettable Payloads"](https://verraes.net/2019/05/eventsourcing-patterns-forgettable-payloads/), May 2019.
-7. <span id="ref-eip"></span>Gregor Hohpe and Bobby Woolf, ["Claim Check"](https://www.enterpriseintegrationpatterns.com/patterns/messaging/StoreInLibrary.html), *Enterprise Integration Patterns*, Addison-Wesley, 2003.
-8. <span id="ref-verraes-impl"></span>Mathias Verraes, ["Patterns Are Not Defined by Their Implementation"](https://verraes.net/2019/07/patterns-are-not-defined-by-their-implementation/), July 2019.
-9. <span id="ref-verraes-cs"></span>Mathias Verraes, ["Eventsourcing Patterns: Crypto-Shredding"](https://verraes.net/2019/05/eventsourcing-patterns-throw-away-the-key/), May 2019.
+1. <span id="ref-gdpr"></span>[Regulation (EU) 2016/679 (General Data Protection Regulation)](https://eur-lex.europa.eu/eli/reg/2016/679/oj), EUR-Lex. Articles cited: 4(12) personal data breach; 12(3) time limits for responding to requests (the UK has since moved its version into Article 12A<sup>[23](#ref-uk-12a)</sup>); 17 right to erasure; 30 records of processing activities; 33 breach notification; 83(5) administrative fines.
+2. <span id="ref-nist-8547"></span>D. Moody, R. Perlner, A. Robinson, A. Regenscheid, D. Cooper, [NIST IR 8547: Transition to Post-Quantum Cryptography Standards](https://csrc.nist.gov/pubs/ir/8547/final), NIST, October 2026.
+3. <span id="ref-verraes-cs"></span>Mathias Verraes, ["Eventsourcing Patterns: Crypto-Shredding"](https://verraes.net/2019/05/eventsourcing-patterns-throw-away-the-key/), May 2019.
+4. <span id="ref-hipaa"></span>[45 CFR § 164.310(d)(2)(i), Disposal](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-C/section-164.310), HIPAA Security Rule, eCFR.
+5. <span id="ref-pci"></span>PCI Security Standards Council, *PCI DSS v4.0.1: Requirements and Testing Procedures*, Requirement 3.2.1, June 2024. [Document library](https://www.pcisecuritystandards.org/document_library/).
+6. <span id="ref-ccpa"></span>[California Civil Code § 1798.105, Consumers' Right to Delete Personal Information](https://cppa.ca.gov/regulations/pdf/20260101_ccpa_statute.pdf), California Privacy Protection Agency compilation of the CCPA statute.
+7. <span id="ref-verraes-fp"></span>Mathias Verraes, ["Eventsourcing Patterns: Forgettable Payloads"](https://verraes.net/2019/05/eventsourcing-patterns-forgettable-payloads/), May 2019.
+8. <span id="ref-eip"></span>Gregor Hohpe and Bobby Woolf, ["Claim Check"](https://www.enterpriseintegrationpatterns.com/patterns/messaging/StoreInLibrary.html), *Enterprise Integration Patterns*, Addison-Wesley, 2003.
+9. <span id="ref-verraes-impl"></span>Mathias Verraes, ["Patterns Are Not Defined by Their Implementation"](https://verraes.net/2019/07/patterns-are-not-defined-by-their-implementation/), July 2019.
 10. <span id="ref-reddit"></span>u/Secret-Wind-1, comment on ["What is the most difficult problem you solved in a distributed architecture?"](https://www.reddit.com/r/softwarearchitecture/comments/1yezni2/what_is_the_most_difficult_problem_you_solved_in/), r/softwarearchitecture, December 2026.
-11. <span id="ref-rfc2104"></span>H. Krawczyk, M. Bellare, R. Canetti, [RFC 2104: HMAC: Keyed-Hashing for Message Authentication](https://www.rfc-editor.org/rfc/rfc2104), February 1997.
-12. <span id="ref-tahoe"></span>Zooko Wilcox-O'Hearn, ["Drew Perttula and Attacks on Convergent Encryption"](https://tahoe-lafs.org/hacktahoelafs/drew_perttula.html), Tahoe-LAFS, March 2008.
-13. <span id="ref-protobuf"></span>["Proto Serialization Is Not Canonical"](https://protobuf.dev/programming-guides/serialization-not-canonical/), Protocol Buffers documentation.
-14. <span id="ref-rfc3986"></span>T. Berners-Lee, R. Fielding, L. Masinter, [RFC 3986: Uniform Resource Identifier (URI): Generic Syntax](https://www.rfc-editor.org/rfc/rfc3986), January 2005.
-15. <span id="ref-gcm"></span>M. Dworkin, [NIST SP 800-38D: Recommendation for Block Cipher Modes of Operation: Galois/Counter Mode (GCM) and GMAC](https://csrc.nist.gov/pubs/sp/800/38/d/final), November 2007.
-16. <span id="ref-xchacha"></span>S. Arciszewski, [draft-irtf-cfrg-xchacha: XChaCha: eXtended-nonce ChaCha and AEAD_XChaCha20_Poly1305](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha), IRTF CFRG Internet-Draft (expired).
-17. <span id="ref-rfc5116"></span>D. McGrew, [RFC 5116: An Interface and Algorithms for Authenticated Encryption](https://www.rfc-editor.org/rfc/rfc5116), January 2008.
-18. <span id="ref-nist-8547"></span>D. Moody, R. Perlner, A. Robinson, A. Regenscheid, D. Cooper, [NIST IR 8547: Transition to Post-Quantum Cryptography Standards](https://csrc.nist.gov/pubs/ir/8547/final), NIST, October 2026.
-19. <span id="ref-csa-8547"></span>Cloud Security Alliance, ["NIST IR 8547 Final: Post-Quantum Deadlines Become Vendor Requirements"](https://labs.cloudsecurityalliance.org/research/csa-research-note-nist-ir8547-pqc-transition-20261030-csa-st/), October 2026.
-20. <span id="ref-int08h"></span>int08h, ["P-256, Workhorse Elliptic Curve, Dies at 29"](https://www.int08h.com/post/p-256-obituary/), December 2026. Satire.
-21. <span id="ref-nist-cswp39"></span>NIST, [CSWP 39: Considerations for Achieving Crypto Agility: Strategies and Practices](https://csrc.nist.gov/pubs/cswp/39/upd1/considerations-for-achieving-crypto-agility/final), December 2025, updated June 2026.
-22. <span id="ref-nist-pqc-faq"></span>NIST, [Post-Quantum Cryptography FAQs](https://csrc.nist.gov/projects/post-quantum-cryptography/faqs).
-23. <span id="ref-bellare-hmac"></span>M. Bellare, ["New Proofs for NMAC and HMAC: Security without Collision-Resistance"](https://eprint.iacr.org/2006/043), CRYPTO 2006; full version in *Journal of Cryptology* 28(4), 2015.
+11. <span id="ref-csa-8547"></span>Cloud Security Alliance, ["NIST IR 8547 Final: Post-Quantum Deadlines Become Vendor Requirements"](https://labs.cloudsecurityalliance.org/research/csa-research-note-nist-ir8547-pqc-transition-20261030-csa-st/), October 2026.
+12. <span id="ref-int08h"></span>int08h, ["P-256, Workhorse Elliptic Curve, Dies at 29"](https://www.int08h.com/post/p-256-obituary/), December 2026. Satire.
+13. <span id="ref-nist-cswp39"></span>NIST, [CSWP 39: Considerations for Achieving Crypto Agility: Strategies and Practices](https://csrc.nist.gov/pubs/cswp/39/upd1/considerations-for-achieving-crypto-agility/final), December 2025, updated June 2026.
+14. <span id="ref-nist-pqc-faq"></span>NIST, [Post-Quantum Cryptography FAQs](https://csrc.nist.gov/projects/post-quantum-cryptography/faqs).
+15. <span id="ref-bellare-hmac"></span>M. Bellare, ["New Proofs for NMAC and HMAC: Security without Collision-Resistance"](https://eprint.iacr.org/2006/043), CRYPTO 2006; full version in *Journal of Cryptology* 28(4), 2015.
+16. <span id="ref-tahoe"></span>Zooko Wilcox-O'Hearn, ["Drew Perttula and Attacks on Convergent Encryption"](https://tahoe-lafs.org/hacktahoelafs/drew_perttula.html), Tahoe-LAFS, March 2008.
+17. <span id="ref-rfc2104"></span>H. Krawczyk, M. Bellare, R. Canetti, [RFC 2104: HMAC: Keyed-Hashing for Message Authentication](https://www.rfc-editor.org/rfc/rfc2104), February 1997.
+18. <span id="ref-protobuf"></span>["Proto Serialization Is Not Canonical"](https://protobuf.dev/programming-guides/serialization-not-canonical/), Protocol Buffers documentation.
+19. <span id="ref-rfc3986"></span>T. Berners-Lee, R. Fielding, L. Masinter, [RFC 3986: Uniform Resource Identifier (URI): Generic Syntax](https://www.rfc-editor.org/rfc/rfc3986), January 2005.
+20. <span id="ref-gcm"></span>M. Dworkin, [NIST SP 800-38D: Recommendation for Block Cipher Modes of Operation: Galois/Counter Mode (GCM) and GMAC](https://csrc.nist.gov/pubs/sp/800/38/d/final), November 2007.
+21. <span id="ref-xchacha"></span>S. Arciszewski, [draft-irtf-cfrg-xchacha: XChaCha: eXtended-nonce ChaCha and AEAD_XChaCha20_Poly1305](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha), IRTF CFRG Internet-Draft (expired).
+22. <span id="ref-rfc5116"></span>D. McGrew, [RFC 5116: An Interface and Algorithms for Authenticated Encryption](https://www.rfc-editor.org/rfc/rfc5116), January 2008.
+23. <span id="ref-uk-12a"></span>[UK GDPR Article 12](https://www.legislation.gov.uk/eur/2016/679/article/12), legislation.gov.uk, as amended by the Data (Use and Access) Act 2025, which moves the time limit into Article 12A.
