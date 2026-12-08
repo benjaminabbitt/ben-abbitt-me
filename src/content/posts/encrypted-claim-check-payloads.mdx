@@ -21,8 +21,8 @@ The standard fix, crypto-shredding, fits in one sentence: encrypt each person's 
 ## The Design in Five Lines
 
 1. Events don't carry sensitive payloads. They carry a claim check, a URI to an encrypted blob, plus a keyed digest of the plaintext.
-2. Each aggregate has its own encryption key and digest key. Erasure destroys both and leaves a tombstone. The encrypted blobs can then be deleted as well. The log is never rewritten.
-3. Readers return `Shredded` only when a tombstone says so. Every other unreadable state is a loud, named error.
+2. Each aggregate has its own encryption key and digest key. Erasure appends a tombstone event to the stream and destroys both keys. The encrypted blobs can then be deleted as well. The log is never rewritten.
+3. Readers return `Shredded` only when a tombstone says so. A missing payload with no tombstone yet is `Pending`, and becomes a loud error if the stream never produces one.
 4. Ciphers, keys, and storage backends can all be swapped without touching a single event.
 5. A shred event flows through the normal pipeline, so every read model, cache, and index purges its copies.
 
@@ -68,9 +68,9 @@ Each aggregate has two keys, destroyed together:
 | DEK (data encryption key) | Encrypts payload blobs | Yes, versioned |
 | Digest key | Computes HMAC digests | No, because the digests live in immutable events |
 
-The key record has an explicit state: `ACTIVE`, or `SHREDDED`, a tombstone with a timestamp and no key material. That tombstone is what the whole design rests on.
+The authoritative tombstone is the shred event in the aggregate's own stream. The key record also carries a state, `ACTIVE` or `SHREDDED` (a timestamp, no key material), but that is a fast path for readers, not the source of truth. The stream is the most durable thing in the system, so that is where erasure is recorded.
 
-Where keys live is open. A KMS or a separate store with its own retention policy is preferred. Keys in the main event database are a trap, because every backup keeps them and shredding then erases nothing from the backups. Envelope encryption, wrapping each DEK under a key encryption key (KEK), is also undecided.
+Where keys live is open. A KMS or a separate store with its own retention policy is preferred. Keys in the main event database are a trap, because every backup keeps them and shredding then erases nothing from the backups. Envelope encryption, wrapping each DEK under a key encryption key (KEK), is also undecided. One thing is settled: restoring the key store from an old backup cannot bring shredded keys back for good, because key destruction is a shred-event handler that runs again on replay (see below).
 
 ## The Read Path: Shredded Is Not an Error, Everything Else Is
 
@@ -80,16 +80,35 @@ This is the most important part. The reader returns a typed outcome and never co
 |-----------|---------|----------|
 | Key `ACTIVE`, blob present, decrypts, digest matches | `Ok(payload)` | Normal |
 | Key `SHREDDED` | `Shredded` | Quiet tombstone, no-op downstream |
-| Key `ACTIVE`, blob missing | `Error(MissingBlob)` | Fail loudly: data loss |
+| Blob missing, or key record absent | `Pending(MissingBlob)` or `Pending(KeyMissing)` | Unresolved until the stream decides (below) |
 | Key `ACTIVE`, decryption or tag failure | `Error(DecryptFailed)` | Fail loudly: corruption or wrong key version |
 | Key `ACTIVE`, decrypts, digest mismatch | `Error(IntegrityFailed)` | Fail loudly: tampering, wrong blob, or serialization drift |
-| Key record absent | `Error(KeyMissing)` | Fail loudly: never treat as shredded |
 | Store ID not configured | `Error(UnknownStore)` | Fail loudly: configuration error |
 | Backend unreachable or timing out | `Error(StoreUnavailable)` | Retryable; never missing or shredded |
 
 The tempting shortcut is "can't read it, so it must have been erased." Nothing ever crashes, and a misconfigured store, a bucket lifecycle rule, or an S3 outage all show up as quiet deletions. Under the GDPR, a security failure that leads to accidental loss of personal data is a personal data breach. The controller must document it and must notify the regulator within 72 hours unless it is unlikely to put people at risk.<sup>[1](#ref-gdpr)</sup> Mistaking loss for erasure turns a reportable incident into a silent one.
 
-`KeyMissing` is not a shred either. Shredding writes a tombstone. A key record that is simply gone means something bypassed the shred path, or the key store is pointed at the wrong place. Both are incidents.
+### The tombstone comes after the reads
+
+Replay exposes a timing problem. An aggregate's stream looks like this:
+
+```
+seq 1   CustomerRegistered      → claim check A
+seq 7   ShippingAddressChanged  → claim check B
+...
+seq 42  CustomerShredded        ← the tombstone
+```
+
+A replay reads seq 1 long before it reaches seq 42. If the keys and blobs are gone, the read at seq 1 cannot tell yet whether this is a shred or a loss. Evaluating it "as of seq 1" gives the wrong answer, because the aggregate wasn't tombstoned at that point, so the read fails as missing.
+
+The answer is to defer the verdict, not guess it. A missing blob or key record is `Pending`, and the stream settles it:
+
+- **The replay reaches the aggregate's tombstone:** its pending reads become `Shredded`, quietly.
+- **The replay catches up to the head with no tombstone for that aggregate:** its pending reads become `Error(MissingBlob)` or `Error(KeyMissing)`, loudly, and the rebuild fails.
+
+Projections keep going past pending reads. If they end up `Shredded`, the shred event purges whatever that aggregate contributed anyway. If they end up errors, the rebuild fails and nothing it built is used. The bookkeeping is a set of pending aggregate IDs, so memory scales with shredded aggregates, not events. Corruption is never deferred: a blob that is present but fails decryption or the digest check is an error immediately, because no shred explains it. Loading an aggregate to handle a command reads its whole stream, so any tombstone is seen in the same load.
+
+**Point reads** outside a replay, such as an API fetching one payload by URI, have nothing to catch up to. They return `Pending`, and callers may treat that as absent ("this content is no longer available"). `Pending` is not `Shredded`, though: nothing records it as an erasure, and it is counted in metrics, not swallowed. A caller that needs a definite answer can check the tail of the aggregate's stream for a tombstone. That is supported but discouraged, because it is rarely needed. The guarantee then holds at the system level: every missing payload is eventually classified loudly, by a replay or by the background sweep that resolves pending items against their streams.
 
 ## Swapping the Crypto Without Touching the Log
 
@@ -123,13 +142,15 @@ Every blob is readable under exactly one recorded version at all times, so a cra
 
 ## Shredding and the Copies Downstream
 
-1. Mark the key record `SHREDDED` and destroy every DEK version and the digest key.
-2. Emit a shred event through the normal pipeline. It carries the aggregate ID, a timestamp, and a reason code, never content.
+1. Append a shred event, the tombstone, to the aggregate's stream. It carries the aggregate ID, a timestamp, and a reason code, never content. This is the commit point: from here on, the stream says the aggregate is erased.
+2. The key store's handler for the shred event marks the key record `SHREDDED` and destroys every DEK version and the digest key.
 3. Every projection, snapshot store, cache, and search index purges what it derived from that aggregate.
-4. Shred handlers are idempotent, because replays will deliver the event again.
+4. All shred handlers are idempotent, because replays deliver the event again.
 5. Delete the ciphertext blobs, if you prefer to.
 
-Step 5 is optional, because destroying the keys is what makes the data unrecoverable. It is often worth doing anyway. Deleting the blobs reclaims storage. It removes the live copy that a future break of the cipher would expose, which shrinks the "harvest now, decrypt later" exposure to backups alone. And it gives an answer that needs no cryptography to explain: the data is gone, not just unreadable. The read path does not change. It checks the key state before it fetches the blob, so a `SHREDDED` key returns `Shredded` and a deleted blob is never mistaken for `MissingBlob`. The order matters: delete after the keys are destroyed, never before. A blob deleted under an `ACTIVE` key is data loss, and the reader will say so.
+Making key destruction a handler of the shred event, not a separate step, closes the restore hole. If the key store is restored from a backup taken before the shred, the keys come back, but the tombstone is still in the stream. Any replay that passes it destroys the keys again. A tombstone whose keys are still `ACTIVE` is also a detectable inconsistency worth an alert. Erasure lasts as long as the event store does, which is the strongest guarantee the system can offer.
+
+Step 5 is optional, because destroying the keys is what makes the data unrecoverable. It is often worth doing anyway. Deleting the blobs reclaims storage. It removes the live copy that a future break of the cipher would expose, which shrinks the "harvest now, decrypt later" exposure to backups alone. And it gives an answer that needs no cryptography to explain: the data is gone, not just unreadable. Readers still classify correctly. A `SHREDDED` key returns `Shredded` immediately, and in a replay a missing blob is `Pending` until the tombstone resolves it. The order matters: delete only after the tombstone is in the stream. A blob deleted with no tombstone is data loss, and the replay will say so when it catches up.
 
 Step 3 is where most crypto-shredding designs leak. In CQRS the read side holds denormalized plaintext copies by design, so the write side forgetting is not enough. Routing the shred through the event pipeline means every consumer that saw the data also receives the instruction to forget it. The shred event doubles as the audit record: it proves the erasure happened, and when, without keeping what was erased.
 
@@ -137,7 +158,7 @@ Two gaps remain. **Event metadata** sits outside the blob: a customer email in a
 
 ## Back to the Email
 
-The customer's key record goes to `SHREDDED`, and their keys are destroyed. A shred event goes out, and the read models, caches, and search index purge their copies. The sink registry triggers purges in the warehouse and two processors. The blobs are deleted. Every event is still in the stream, in order, with a claim check that resolves to `Shredded` and a digest nobody can link to anything. Backups hold ciphertext with no key until they expire.
+A tombstone is appended to the customer's stream. The key store's handler destroys their keys. The same event goes out, and the read models, caches, and search index purge their copies. The sink registry triggers purges in the warehouse and two processors. The blobs are deleted. Every event is still in the stream, in order, with a claim check that resolves to `Shredded` and a digest nobody can link to anything. Backups hold ciphertext with no key until they expire.
 
 The log is still append-only, and the history is intact. The person is gone from it.
 
@@ -184,14 +205,18 @@ The AEAD is open: AES-256-GCM<sup>[20](#ref-gcm)</sup> or XChaCha20-Poly1305.<su
 
 ### Write path
 
-Serialize, compute the digest, choose the address, encrypt under the current DEK version, build the URI, store the blob, then append the event. The event append is the commit point, so the worst case is an orphan blob, never an event pointing at nothing. If the blobs live in the event database, both writes share a transaction. Across backends they can't, so orphans need a garbage-collection sweep, whose policy is open.
+Serialize, compute the digest, choose the address, encrypt under the current DEK version, build the URI, store the blob, then append the event. The event append is the commit point, so the worst case is an orphan blob, never an event pointing at nothing. If the blobs live in the event database, both writes share a transaction. Across backends they can't, so orphans need a garbage-collection sweep. The same sweep resolves `Pending` items from point reads against their streams. Its cadence and grace period are open.
 
 ## The Tests Are the Spec
 
 - **Round trip.** Write, read, payload matches.
 - **Rotation.** Every old address still resolves under the new version. A crash mid-rotation leaves every blob readable.
-- **Shred.** Reads return `Shredded`, and projections rebuilt from replay contain nothing for that aggregate. Deleting the blobs afterwards still yields `Shredded`, never `MissingBlob`.
-- **Integrity.** Flip a ciphertext byte, swap blobs between aggregates, delete a blob under an active key: each yields its own distinct error, and none yields `Shredded`.
+- **Shred.** Reads return `Shredded`, and projections rebuilt from replay contain nothing for that aggregate.
+- **Pending resolution.** Shred, delete the blobs, and replay: reads before the tombstone are `Pending` and resolve to `Shredded` when it is reached. Delete a blob with no tombstone and replay: the rebuild fails at the head with `MissingBlob`.
+- **Corruption is not deferred.** A present blob that fails decryption or the digest check errors immediately, even in an aggregate that is later shredded.
+- **Point reads.** A point read on a missing blob returns `Pending`, never `Shredded` or `MissingBlob`. The sweep later resolves it.
+- **Restore resurrection.** Restore the key store to before a shred, then replay past the tombstone: the keys are destroyed again.
+- **Integrity.** Flip a ciphertext byte or swap blobs between aggregates: each yields its own distinct error, and none yields `Shredded`.
 - **Address modes.** `RANDOM` and `DIGEST` round-trip through the same reader. Switching mid-stream leaves earlier events readable.
 - **Digest independence.** Re-encrypt under a different algorithm and the digest still verifies. Swap two blobs within one aggregate and the digest catches it.
 - **Equality.** Identical payloads in one aggregate produce different digests.
@@ -209,10 +234,10 @@ Round trips pass in almost any design. The integrity and outage tests are the on
 - AEAD: AES-256-GCM or XChaCha20-Poly1305.
 - Address encoding and address-mode policy granularity.
 - Per-blob location overrides for partial migrations.
-- Orphan-blob garbage collection.
+- Orphan-blob and pending-resolution sweep: cadence and grace period.
 - Purging sinks outside the event stream.
 
-None of these change the core. An address only locates a blob, and a digest only verifies it. Keys carry an explicit state. An unreadable payload counts as erased only when a tombstone says so.
+None of these change the core. An address only locates a blob, and a digest only verifies it. The stream records erasure. An unreadable payload counts as erased only when a tombstone says so.
 
 ## Glossary
 
@@ -226,7 +251,8 @@ None of these change the core. An address only locates a blob, and a digest only
 | DEK, KEK | Data encryption key; key encryption key, which wraps DEKs in envelope encryption. |
 | AEAD | Authenticated encryption with associated data, such as AES-GCM or ChaCha20-Poly1305. |
 | HMAC | Hash-based message authentication code (RFC 2104). |
-| Tombstone | A record that says something was deleted on purpose. |
+| Tombstone | The shred event in an aggregate's stream, recording that it was erased on purpose. |
+| `Pending` | A missing payload whose verdict, shredded or lost, waits for the stream to decide. |
 | Confirmation-of-file attack | Confirming a guessed plaintext against a deterministic value derived from it. |
 | Address, payload digest, store ID *(Angzarr)* | Blob locator; HMAC of the plaintext stored in the event; logical name for a blob backend. |
 
