@@ -1,6 +1,7 @@
 ---
 import { type CollectionEntry, getCollection, render } from "astro:content";
 import DishCount from "@/components/DishCount.astro";
+import LinkMarginalia from "@/theme/components/LinkMarginalia.astro";
 import Prose from "@/theme/components/Prose.astro";
 import PageLayout from "@/theme/layouts/PageLayout.astro";
 import { renderInlineMd } from "@/theme/lib/inlineMd";
@@ -78,6 +79,7 @@ const date = post.data.publishDate.toLocaleDateString("sv-SE", { timeZone: "Amer
 			<Content components={{ DishCount }} />
 		</Prose>
 	</article>
+	<LinkMarginalia />
 </PageLayout>
 
 <script is:inline>

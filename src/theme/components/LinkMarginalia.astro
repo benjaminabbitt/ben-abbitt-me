@@ -1,0 +1,152 @@
+---
+// Hover marginalia for links in long-form prose. On wide screens, hovering
+// or focusing a link in `.prose` shows a margin note in the right gutter,
+// level with the link. On narrow screens nothing changes.
+//
+// Note content, first match wins:
+//   1. `[text](url "note")`: the link's title attribute (written by hand).
+//   2. In-page link to a footnote/reference: that list entry's content.
+//   3. In-page link to a heading: "§ Heading text".
+//   4. External link whose URL also appears in a list item that holds a
+//      `ref-*` anchor (the References section): that entry's content.
+//   5. Other external link: its hostname.
+// Links inside the references list itself get no note.
+//
+// The note duplicates content already on the page, so it is aria-hidden;
+// the links keep their normal behaviour.
+---
+
+<div data-link-note class="link-note" aria-hidden="true"></div>
+
+<style>
+	.link-note {
+		position: absolute;
+		z-index: 20;
+		display: none;
+		font-family: var(--font-serif);
+		font-style: italic;
+		color: var(--color-accent);
+		font-size: 14.5px;
+		line-height: 1.5;
+		border-left: 1px solid var(--color-rule);
+		padding: 0.1rem 0 0.1rem 1rem;
+		opacity: 0;
+		transition: opacity 120ms ease-out;
+		pointer-events: none;
+		overflow-wrap: anywhere;
+	}
+	.link-note.is-visible {
+		opacity: 1;
+	}
+	.link-note :global(a) {
+		color: inherit;
+		text-decoration: underline;
+		text-underline-offset: 2px;
+	}
+	.link-note :global(.link-note-host) {
+		font-family: var(--font-mono);
+		font-style: normal;
+		font-size: 12px;
+		color: var(--color-fg-dim);
+	}
+	@media print {
+		.link-note {
+			display: none !important;
+		}
+	}
+</style>
+
+<script is:inline>
+	(function () {
+		const note = document.querySelector("[data-link-note]");
+		const prose = document.querySelector("article .prose");
+		if (!note || !prose) return;
+
+		const GAP = 40;
+		const MIN_WIDTH = 170;
+		const MAX_WIDTH = 260;
+
+		// Reference entries: list items that hold an element with id="ref-*".
+		const refItems = Array.from(prose.querySelectorAll("li")).filter((li) =>
+			li.querySelector('[id^="ref-"]'),
+		);
+		const refByHref = new Map();
+		for (const li of refItems) {
+			for (const a of li.querySelectorAll("a[href]")) {
+				if (!refByHref.has(a.href)) refByHref.set(a.href, li);
+			}
+		}
+
+		function escapeText(s) {
+			const d = document.createElement("div");
+			d.textContent = s;
+			return d.innerHTML;
+		}
+
+		function contentFor(a) {
+			if (refItems.some((li) => li.contains(a))) return null;
+			const title = a.getAttribute("title");
+			if (title) return escapeText(title);
+
+			const raw = a.getAttribute("href") || "";
+			if (raw.startsWith("#") && raw.length > 1) {
+				const target = document.getElementById(decodeURIComponent(raw.slice(1)));
+				if (!target) return null;
+				const li = target.closest("li");
+				if (li && prose.contains(li)) return li.innerHTML;
+				if (/^H[2-4]$/.test(target.tagName)) {
+					const text = (target.textContent || "").replace(/¶\s*$/, "").trim();
+					return "§ " + escapeText(text);
+				}
+				return null;
+			}
+
+			let url;
+			try {
+				url = new URL(a.href);
+			} catch {
+				return null;
+			}
+			if (url.origin === location.origin) return null;
+			const ref = refByHref.get(a.href);
+			if (ref) return ref.innerHTML;
+			return '<span class="link-note-host">' + escapeText(url.hostname.replace(/^www\./, "")) + " ↗</span>";
+		}
+
+		let hideTimer = 0;
+
+		function show(a) {
+			const html = contentFor(a);
+			if (!html) return hide();
+			const proseRect = prose.getBoundingClientRect();
+			const room = document.documentElement.clientWidth - proseRect.right - GAP - 16;
+			if (room < MIN_WIDTH) return hide();
+			clearTimeout(hideTimer);
+			note.innerHTML = html;
+			// Footnote entries hold their own anchor span; drop the number prefix noise.
+			note.querySelectorAll('[id^="ref-"]').forEach((el) => el.removeAttribute("id"));
+			const linkRect = a.getBoundingClientRect();
+			note.style.width = Math.min(MAX_WIDTH, room) + "px";
+			note.style.left = proseRect.right + window.scrollX + GAP + "px";
+			note.style.top = linkRect.top + window.scrollY + "px";
+			note.style.display = "block";
+			requestAnimationFrame(() => note.classList.add("is-visible"));
+		}
+
+		function hide() {
+			note.classList.remove("is-visible");
+			clearTimeout(hideTimer);
+			hideTimer = setTimeout(() => {
+				note.style.display = "none";
+			}, 140);
+		}
+
+		for (const a of prose.querySelectorAll("a[href]")) {
+			if (a.classList.contains("heading-anchor")) continue;
+			a.addEventListener("mouseenter", () => show(a));
+			a.addEventListener("mouseleave", hide);
+			a.addEventListener("focus", () => show(a));
+			a.addEventListener("blur", hide);
+		}
+	})();
+</script>
