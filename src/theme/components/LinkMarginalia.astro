@@ -12,8 +12,13 @@
 //   5. Other external link: its hostname.
 // Links inside the references list itself get no note.
 //
-// The note duplicates content already on the page, so it is aria-hidden;
-// the links keep their normal behaviour.
+// The note duplicates content already on the page, so it is aria-hidden.
+//
+// While its note is showing, a footnote link points at the cited source
+// itself (the first external link in its reference entry), not at the local
+// #ref-* fragment: the note already shows the entry, so a click should go
+// where the entry points. Where no note can show (narrow screens), footnote
+// links keep their fragment href and jump to the reference list.
 ---
 
 <div data-link-note class="link-note" aria-hidden="true"></div>
@@ -77,6 +82,25 @@
 			}
 		}
 
+		// Footnote links whose reference entry cites an external source.
+		for (const a of prose.querySelectorAll('a[href^="#"]')) {
+			const id = decodeURIComponent((a.getAttribute("href") || "").slice(1));
+			const target = id && document.getElementById(id);
+			const li = target && target.closest("li");
+			if (!li || !refItems.includes(li)) continue;
+			const src = Array.from(li.querySelectorAll("a[href]")).find((x) => {
+				try {
+					return new URL(x.href).origin !== location.origin;
+				} catch {
+					return false;
+				}
+			});
+			if (src) {
+				a.dataset.fragmentHref = a.getAttribute("href");
+				a.dataset.sourceHref = src.href;
+			}
+		}
+
 		function escapeText(s) {
 			const d = document.createElement("div");
 			d.textContent = s;
@@ -114,6 +138,14 @@
 		}
 
 		let hideTimer = 0;
+		let current = null;
+
+		function restoreHref() {
+			if (current && current.dataset.fragmentHref) {
+				current.setAttribute("href", current.dataset.fragmentHref);
+			}
+			current = null;
+		}
 
 		function show(a) {
 			const html = contentFor(a);
@@ -122,6 +154,9 @@
 			const room = document.documentElement.clientWidth - proseRect.right - GAP - 16;
 			if (room < MIN_WIDTH) return hide();
 			clearTimeout(hideTimer);
+			restoreHref();
+			if (a.dataset.sourceHref) a.setAttribute("href", a.dataset.sourceHref);
+			current = a;
 			note.innerHTML = html;
 			// Footnote entries hold their own anchor span; drop the number prefix noise.
 			note.querySelectorAll('[id^="ref-"]').forEach((el) => el.removeAttribute("id"));
@@ -134,6 +169,7 @@
 		}
 
 		function hide() {
+			restoreHref();
 			note.classList.remove("is-visible");
 			clearTimeout(hideTimer);
 			hideTimer = setTimeout(() => {
