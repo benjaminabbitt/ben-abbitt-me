@@ -21,7 +21,7 @@ The standard fix, crypto-shredding, fits in one sentence: encrypt each person's 
 ## The Design in Five Lines
 
 1. Events don't carry sensitive payloads. They carry a claim check, a URI to an encrypted blob, plus a keyed digest of the plaintext.
-2. Each aggregate has its own encryption key and digest key. Erasure destroys both and leaves a tombstone. The log is never rewritten.
+2. Each aggregate has its own encryption key and digest key. Erasure destroys both and leaves a tombstone. The encrypted blobs can then be deleted as well. The log is never rewritten.
 3. Readers return `Shredded` only when a tombstone says so. Every other unreadable state is a loud, named error.
 4. Ciphers, keys, and storage backends can all be swapped without touching a single event.
 5. A shred event flows through the normal pipeline, so every read model, cache, and index purges its copies.
@@ -48,7 +48,7 @@ Two established patterns cover the basics.
 
 On a recent [r/softwarearchitecture thread](https://www.reddit.com/r/softwarearchitecture/comments/1yezni2/what_is_the_most_difficult_problem_you_solved_in/) about the hardest problems in distributed systems, [u/Secret-Wind-1](https://www.reddit.com/user/Secret-Wind-1/) listed "the way of 'removing' personal data from event-stores." Someone replied with the textbook answer: encrypt it, keep the keys separately, delete them. Secret-Wind-1: "That's why I wrote 'removing' in quotes."<sup>[10](#ref-reddit)</sup>
 
-The quotes are the point. Nothing is removed. The bytes stay put, and what changes is whether anyone can read them. A system built on that has to know exactly which unreadable bytes are erased and which are just lost. The textbook answer doesn't say how to tell them apart, how to keep a hash from giving the data away, or what to do when the cipher itself has to change. The rest of this post does.
+The quotes are the point. Nothing in the log is removed. The events stay put, and what changes is whether anyone can read what they point to. A system built on that has to know exactly which unreadable bytes are erased and which are just lost. The textbook answer doesn't say how to tell them apart, how to keep a hash from giving the data away, or what to do when the cipher itself has to change. The rest of this post does.
 
 ## How It Fits Together
 
@@ -119,7 +119,7 @@ Every blob is readable under exactly one recorded version at all times, so a cra
 
 **The digest algorithm** is the one thing that cannot migrate, because old digests sit in immutable events. `digest_alg` lets new events use a new MAC. That is why the digest is the most conservative choice in the design. HMAC's security rests on its compression function behaving as a pseudorandom function, not on collision resistance,<sup>[15](#ref-bellare-hmac)</sup> so the collision attacks that retired MD5 and SHA-1 do not carry over the same way.
 
-**What swapping cannot fix:** copies that already exist. Backups, replicas, and anything exfiltrated stay under the old cipher. NIST names this threat "harvest now, decrypt later."<sup>[2](#ref-nist-8547)</sup> A shred is only as permanent as the cipher on every remaining copy. Use a strong symmetric cipher, and put blob-store backups on an expiry schedule, the same discipline key backups need.
+**What swapping cannot fix:** copies that already exist. Backups, replicas, and anything exfiltrated stay under the old cipher. NIST names this threat "harvest now, decrypt later."<sup>[2](#ref-nist-8547)</sup> A shred is only as permanent as the cipher on every remaining copy. Use a strong symmetric cipher, delete shredded blobs from the live store, and put blob-store backups on an expiry schedule, the same discipline key backups need.
 
 ## Shredding and the Copies Downstream
 
@@ -127,7 +127,9 @@ Every blob is readable under exactly one recorded version at all times, so a cra
 2. Emit a shred event through the normal pipeline. It carries the aggregate ID, a timestamp, and a reason code, never content.
 3. Every projection, snapshot store, cache, and search index purges what it derived from that aggregate.
 4. Shred handlers are idempotent, because replays will deliver the event again.
-5. Optionally delete the ciphertext. Once the keys are gone this is storage cleanup, not security.
+5. Delete the ciphertext blobs, if you prefer to.
+
+Step 5 is optional, because destroying the keys is what makes the data unrecoverable. It is often worth doing anyway. Deleting the blobs reclaims storage. It removes the live copy that a future break of the cipher would expose, which shrinks the "harvest now, decrypt later" exposure to backups alone. And it gives an answer that needs no cryptography to explain: the data is gone, not just unreadable. The read path does not change. It checks the key state before it fetches the blob, so a `SHREDDED` key returns `Shredded` and a deleted blob is never mistaken for `MissingBlob`. The order matters: delete after the keys are destroyed, never before. A blob deleted under an `ACTIVE` key is data loss, and the reader will say so.
 
 Step 3 is where most crypto-shredding designs leak. In CQRS the read side holds denormalized plaintext copies by design, so the write side forgetting is not enough. Routing the shred through the event pipeline means every consumer that saw the data also receives the instruction to forget it. The shred event doubles as the audit record: it proves the erasure happened, and when, without keeping what was erased.
 
@@ -135,7 +137,7 @@ Two gaps remain. **Event metadata** sits outside the blob: a customer email in a
 
 ## Back to the Email
 
-The customer's key record goes to `SHREDDED`, and their keys are destroyed. A shred event goes out, and the read models, caches, and search index purge their copies. The sink registry triggers purges in the warehouse and two processors. Every event is still in the stream, in order, with a claim check that resolves to `Shredded` and a digest nobody can link to anything. Backups hold ciphertext with no key.
+The customer's key record goes to `SHREDDED`, and their keys are destroyed. A shred event goes out, and the read models, caches, and search index purge their copies. The sink registry triggers purges in the warehouse and two processors. The blobs are deleted. Every event is still in the stream, in order, with a claim check that resolves to `Shredded` and a digest nobody can link to anything. Backups hold ciphertext with no key until they expire.
 
 The log is still append-only, and the history is intact. The person is gone from it.
 
@@ -188,7 +190,7 @@ Serialize, compute the digest, choose the address, encrypt under the current DEK
 
 - **Round trip.** Write, read, payload matches.
 - **Rotation.** Every old address still resolves under the new version. A crash mid-rotation leaves every blob readable.
-- **Shred.** Reads return `Shredded`, and projections rebuilt from replay contain nothing for that aggregate.
+- **Shred.** Reads return `Shredded`, and projections rebuilt from replay contain nothing for that aggregate. Deleting the blobs afterwards still yields `Shredded`, never `MissingBlob`.
 - **Integrity.** Flip a ciphertext byte, swap blobs between aggregates, delete a blob under an active key: each yields its own distinct error, and none yields `Shredded`.
 - **Address modes.** `RANDOM` and `DIGEST` round-trip through the same reader. Switching mid-stream leaves earlier events readable.
 - **Digest independence.** Re-encrypt under a different algorithm and the digest still verifies. Swap two blobs within one aggregate and the digest catches it.
