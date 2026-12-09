@@ -14,9 +14,11 @@ When someone invokes the right to erasure under the GDPR, you have one month to 
 The standard fix, crypto-shredding, fits in one sentence: encrypt each person's data under its own key, and destroy the key when they ask to be forgotten. This post is about four things that sentence leaves out.
 
 - **Data loss that looks like deletion.** A naive reader treats every unreadable payload as "shredded." Then an S3 outage, a botched migration, or a lost key shows up as a batch of routine erasures. Under the GDPR, accidental loss of personal data is a personal data breach,<sup>[1](#ref-gdpr)</sup> and the regulators' own guidance lists a lost decryption key and accidentally deleted data as examples.<sup>[2](#ref-edpb-breach)</sup> If it puts people at risk, you have 72 hours to report it. Mistake it for erasure and you never do.
-- **Hashes that outlive the key.** A salted hash of a birth year or a consent flag can be reversed by guessing.<sup>[3](#ref-tahoe)</sup> If your events carry one, destroying the key erased nothing.
+- **Hashes that outlive the key.** A consent flag has two possible values. A birth year has about 120. Hash either with a salt stored beside it, and anyone can reverse it by trying every value.<sup>[3](#ref-tahoe)</sup> If your events carry one, destroying the key erased nothing.
 - **Crypto with an expiry date.** NIST has scheduled the retirement of today's public-key algorithms, starting after 2030.<sup>[4](#ref-nist-8547)</sup> If the ciphertext lives inside immutable events, you can neither re-encrypt it nor retire the old algorithm.
 - **Copies you forgot about.** Read models, snapshots, search indexes, backups, and warehouse exports all hold data the event store no longer controls.
+
+Quick test: if an S3 bucket lost a thousand payloads tonight, would your system log a breach, or a thousand erasures?
 
 ## The Design in Five Lines
 
@@ -42,7 +44,7 @@ The GDPR is one source of this obligation, not the only one. The HIPAA Security 
 
 Two established patterns cover the basics.
 
-**Forgettable payloads.** Keep personal data out of the event, in a separate store you can delete from, and have the event refer to it. Mathias Verraes named the pattern.<sup>[9](#ref-verraes-fp)</sup> Mechanically it looks like the **Claim Check** pattern from *Enterprise Integration Patterns*, which stores a message's data elsewhere and passes a key in its place.<sup>[10](#ref-eip)</sup> Verraes argues they are different patterns because the intent differs: Claim Check keeps messages small, and Forgettable Payloads makes data deletable without touching the event store.<sup>[11](#ref-verraes-impl)</sup> This design uses both names on purpose. The reference is a claim check, and it exists so the payload can be forgotten.
+**Forgettable payloads.** Keep personal data out of the event, in a separate store you can delete from, and have the event refer to it. Mathias Verraes named the pattern.<sup>[9](#ref-verraes-fp)</sup> Mechanically it looks like the **Claim Check** pattern from *Enterprise Integration Patterns*, which stores a message's data elsewhere and passes a key in its place.<sup>[10](#ref-eip)</sup> Verraes argues they are different patterns because the intent differs: Claim Check keeps messages small, and Forgettable Payloads makes data deletable without touching the event store.<sup>[11](#ref-verraes-impl)</sup> This design uses both names on purpose. The reference is a claim check, and it exists so the payload can be forgotten. Think of a coat check: the event keeps the ticket, the blob store keeps the coat, and crypto-shredding burns the cloakroom key.
 
 **Crypto-shredding.** Encrypt the data and delete the key when it has to go.<sup>[5](#ref-verraes-cs)</sup> The ciphertext stays in the log and every backup, and without the key it is noise.
 
@@ -101,7 +103,7 @@ seq 42  CustomerShredded        ← the tombstone
 
 A replay reads seq 1 long before it reaches seq 42. If the keys and blobs are gone, the read at seq 1 cannot tell yet whether this is a shred or a loss. Evaluating it "as of seq 1" gives the wrong answer, because the aggregate wasn't tombstoned at that point, so the read fails as missing.
 
-The answer is to defer the verdict, not guess it. A missing blob or key record is `Pending`, and the stream settles it:
+The answer is to defer the verdict, not guess it. Until the stream has been read to the end, a missing payload is Schrödinger's: shredded and lost at once, and only the stream can open the box. A missing blob or key record is `Pending`, and the stream settles it:
 
 - **The replay reaches the aggregate's tombstone:** its pending reads become `Shredded`, quietly.
 - **The replay catches up to the head with no tombstone for that aggregate:** its pending reads become `Error(MissingBlob)` or `Error(KeyMissing)`, loudly, and the rebuild fails.
@@ -148,13 +150,13 @@ Every blob is readable under exactly one recorded version at all times, so a cra
 4. All shred handlers are idempotent, because replays deliver the event again.
 5. Delete the ciphertext blobs, if you prefer to.
 
-Making key destruction a handler of the shred event, not a separate step, closes the restore hole. If the key store is restored from a backup taken before the shred, the keys come back, but the tombstone is still in the stream. Any replay that passes it destroys the keys again. A tombstone whose keys are still `ACTIVE` is also a detectable inconsistency worth an alert. Erasure lasts as long as the event store does, which is the strongest guarantee the system can offer.
+Making key destruction a handler of the shred event, not a separate step, closes the restore hole. Restore the key store from a backup taken before the shred, and the dead keys rise again. But the tombstone is still in the stream, and any replay that passes it buries them. A tombstone whose keys are still `ACTIVE` is also a detectable inconsistency worth an alert. Erasure lasts as long as the event store does, which is the strongest guarantee the system can offer.
 
 Step 5 is optional, because destroying the keys is what makes the data unrecoverable. It is often worth doing anyway. Deleting the blobs reclaims storage. It removes the live copy that a future break of the cipher would expose, which shrinks the "harvest now, decrypt later" exposure to backups alone. And it gives an answer that needs no cryptography to explain: the data is gone, not just unreadable. Readers still classify correctly. A `SHREDDED` key returns `Shredded` immediately, and in a replay a missing blob is `Pending` until the tombstone resolves it. The order matters: delete only after the tombstone is in the stream. A blob deleted with no tombstone is data loss, and the replay will say so when it catches up.
 
 Step 3 is the one that destroying a key does not cover. In CQRS the read side holds denormalized plaintext copies by design: a projection decrypts the payload to build its rows, and those rows are outside the cipher's reach. Forgetting on the write side is not enough. Routing the shred through the event pipeline means every consumer that saw the data also receives the instruction to forget it. The shred event doubles as the audit record: it proves the erasure happened, and when, without keeping what was erased.
 
-Two gaps remain. **Event metadata** sits outside the blob: a customer email in a header, a stream name, or a correlation ID survives the shred, and keeping identifiers out of metadata is a modeling rule no storage layer can enforce. **Sinks outside the stream**, such as exports, warehouses, and third-party processors, never see the shred event. The plan is a registry of those sinks with a purge procedure for each. It overlaps with the records of processing GDPR Article 30 already requires, which list recipients of the data.<sup>[1](#ref-gdpr)</sup>
+Two gaps remain. **Event metadata** sits outside the blob. The fastest way to defeat crypto-shredding is to put the customer's email in the stream name: that, a header, or a correlation ID survives the shred, and keeping identifiers out of metadata is a modeling rule no storage layer can enforce. **Sinks outside the stream**, such as exports, warehouses, and third-party processors, never see the shred event. The plan is a registry of those sinks with a purge procedure for each. It overlaps with the records of processing GDPR Article 30 already requires, which list recipients of the data.<sup>[1](#ref-gdpr)</sup>
 
 ## Back to the Email
 
@@ -215,7 +217,7 @@ Serialize, compute the digest, choose the address, encrypt under the current DEK
 - **Pending resolution.** Shred, delete the blobs, and replay: reads before the tombstone are `Pending` and resolve to `Shredded` when it is reached. Delete a blob with no tombstone and replay: the rebuild fails at the head with `MissingBlob`.
 - **Corruption is not deferred.** A present blob that fails decryption or the digest check errors immediately, even in an aggregate that is later shredded.
 - **Point reads.** A point read on a missing blob returns `Pending`, never `Shredded` or `MissingBlob`. The sweep later resolves it.
-- **Restore resurrection.** Restore the key store to before a shred, then replay past the tombstone: the keys are destroyed again.
+- **Zombie keys.** Restore the key store to before a shred, then replay past the tombstone: the keys are destroyed again.
 - **Integrity.** Flip a ciphertext byte or swap blobs between aggregates: each yields its own distinct error, and none yields `Shredded`.
 - **Address modes.** `RANDOM` and `DIGEST` round-trip through the same reader. Switching mid-stream leaves earlier events readable.
 - **Digest independence.** Re-encrypt under a different algorithm and the digest still verifies. Swap two blobs within one aggregate and the digest catches it.
@@ -225,7 +227,7 @@ Serialize, compute the digest, choose the address, encrypt under the current DEK
 - **Outage.** An unreachable backend yields `StoreUnavailable`, never `MissingBlob` or `Shredded`.
 - **Confirmation resistance.** With the digest key destroyed, no digest or `DIGEST`-mode address can be confirmed against a guess, and no plain-hash fallback exists.
 
-A round trip only proves the happy path. The integrity and outage tests are the ones that prove every way the system can break produces something other than a quiet `Shredded`.
+A round trip only proves the happy path. Erasure lives entirely on the unhappy one. The integrity and outage tests are the ones that prove every way the system can break produces something other than a quiet `Shredded`.
 
 ## Still Open
 
