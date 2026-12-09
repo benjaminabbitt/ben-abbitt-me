@@ -7,9 +7,11 @@ marginalia: "People have a right to be deleted, and an event store is built neve
 visibility: draft
 ---
 
-If your event-sourced system stores personal data, you already have a deletion problem. Nobody has asked you to delete anything yet.
+A customer emails support: *delete everything you have on me.*
 
-When someone invokes the right to erasure under the GDPR, you have one month to act.<sup>[1](#ref-gdpr)</sup> Your event store is built on the promise that nothing is ever deleted. Ignoring the request is not an option: infringing a data subject's rights carries fines of up to €20 million or 4% of worldwide annual turnover, whichever is higher.<sup>[1](#ref-gdpr)</sup>
+Their name is in a `CustomerRegistered` event from three years ago. Their address is in six `ShippingAddressChanged` events. All of it has been replayed into read models, indexed, snapshotted, backed up nightly, and exported to the warehouse. And your event store is built on a promise: nothing in it is ever deleted.
+
+The GDPR gives you one month to act.<sup>[1](#ref-gdpr)</sup> Ignoring the request is not an option: infringing a data subject's rights carries fines of up to €20 million or 4% of worldwide annual turnover, whichever is higher.<sup>[1](#ref-gdpr)</sup> If your event-sourced system stores personal data, this email is already on its way.
 
 The standard fix, crypto-shredding, fits in one sentence: encrypt each person's data under its own key, and destroy the key when they ask to be forgotten. This post is about four things that sentence leaves out.
 
@@ -36,7 +38,7 @@ This is the payload half of the design for [Angzarr](https://angzarr.io) ([GitHu
 
 ## Why Event Sourcing Makes This Hard
 
-A customer emails support: delete everything you have on me. In a CRUD system you find the rows, delete them, and chase the copies. In an event-sourced system the customer's name is in a `CustomerRegistered` event from three years ago, and their address is in six `ShippingAddressChanged` events. All of it has been replayed into read models, indexed, snapshotted, backed up nightly, and exported to the warehouse. Events are facts, every projection and audit trail depends on them never changing, and you cannot rewrite them without breaking the guarantee that makes the system worth building.
+In a CRUD system you would find the customer's rows, delete them, and chase the copies. In an event-sourced system there are no rows to delete. Events are facts, every projection and audit trail depends on them never changing, and you cannot rewrite them without breaking the guarantee that makes the system worth building.
 
 The GDPR is one source of this obligation, not the only one. The HIPAA Security Rule requires policies for the final disposition of electronic health information.<sup>[6](#ref-hipaa)</sup> PCI DSS 3.2.1 requires cardholder data past its retention period to be securely deleted or rendered unrecoverable.<sup>[7](#ref-pci)</sup> The CCPA has its own right to delete.<sup>[8](#ref-ccpa)</sup> Contracts end with destruction clauses, and retention schedules say records live seven years <abbr title="Illustrative: an example figure, not a cited requirement. Your retention schedule sets its own.">(illus.)</abbr> and then go. Whenever sensitive data has a shorter legal life than the log it is written to, you have this problem.
 
