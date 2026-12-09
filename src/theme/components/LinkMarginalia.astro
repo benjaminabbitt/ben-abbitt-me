@@ -12,6 +12,10 @@
 //   5. Other external link: its hostname.
 // Links inside the references list itself get no note.
 //
+// `<abbr title="...">` in prose gets the same treatment: its title shows as
+// a margin note (and the native tooltip is suppressed while it does). Use it
+// for short inline markers like "(illus.)". Narrow screens keep the tooltip.
+//
 // The note duplicates content already on the page, so it is aria-hidden.
 //
 // While its note is showing, a footnote link points at the cited source
@@ -39,6 +43,12 @@
 		transition: opacity 120ms ease-out;
 		pointer-events: none;
 		overflow-wrap: anywhere;
+	}
+	:global(article .prose abbr[title]),
+	:global(article .prose abbr[data-note]) {
+		cursor: help;
+		text-decoration: underline dotted;
+		text-underline-offset: 2px;
 	}
 	.link-note.is-visible {
 		opacity: 1;
@@ -108,6 +118,7 @@
 		}
 
 		function contentFor(a) {
+			if (a.tagName === "ABBR") return a.dataset.note ? escapeText(a.dataset.note) : null;
 			if (refItems.some((li) => li.contains(a))) return null;
 			const title = a.getAttribute("title");
 			if (title) return escapeText(title);
@@ -144,6 +155,9 @@
 			if (current && current.dataset.fragmentHref) {
 				current.setAttribute("href", current.dataset.fragmentHref);
 			}
+			if (current && current.tagName === "ABBR" && current.dataset.note) {
+				current.setAttribute("title", current.dataset.note);
+			}
 			current = null;
 		}
 
@@ -156,6 +170,7 @@
 			clearTimeout(hideTimer);
 			restoreHref();
 			if (a.dataset.sourceHref) a.setAttribute("href", a.dataset.sourceHref);
+			if (a.tagName === "ABBR") a.removeAttribute("title");
 			current = a;
 			note.innerHTML = html;
 			// Footnote entries hold their own anchor span; drop the number prefix noise.
@@ -177,7 +192,12 @@
 			}, 140);
 		}
 
-		for (const a of prose.querySelectorAll("a[href]")) {
+		for (const ab of prose.querySelectorAll("abbr[title]")) {
+			ab.dataset.note = ab.getAttribute("title");
+			if (!ab.hasAttribute("tabindex")) ab.setAttribute("tabindex", "0");
+		}
+
+		for (const a of prose.querySelectorAll("a[href], abbr[data-note]")) {
 			if (a.classList.contains("heading-anchor")) continue;
 			a.addEventListener("mouseenter", () => show(a));
 			a.addEventListener("mouseleave", hide);
