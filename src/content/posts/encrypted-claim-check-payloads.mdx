@@ -25,7 +25,7 @@ Quick test: if an S3 bucket lost a thousand payloads tonight, would your system 
 ## The Design in Five Lines
 
 1. Events don't carry sensitive payloads. They carry a claim check, a URI to an encrypted blob, plus a keyed digest of the plaintext.
-2. Each aggregate has its own encryption key and digest key. Erasure appends a tombstone event to the stream and destroys both keys. The encrypted blobs can then be deleted as well. The log is never rewritten.
+2. Each aggregate has its own encryption key and digest key. For personal data the aggregate is usually the person: a `Customer`, a `Patient`, an `Account`. So "per-aggregate key" in practice means one key per person. Erasure appends a tombstone event to the stream and destroys both keys. The encrypted blobs can then be deleted as well. The log is never rewritten.
 3. Readers return `Shredded` only when a tombstone says so. A missing payload with no tombstone yet is `Pending`, and becomes a loud error if the stream never produces one.
 4. Ciphers, keys, and storage backends can all be swapped without touching a single event.
 5. A shred event flows through the normal pipeline, so every read model, cache, and index purges its copies.
@@ -247,7 +247,7 @@ None of these change the core. An address only locates a blob, and a digest only
 
 | Term | Meaning here |
 |------|--------------|
-| Aggregate | The DDD consistency boundary, and the unit of shredding. |
+| Aggregate | The DDD consistency boundary, and the unit of shredding. For personal data, usually the person (`Customer`, `Patient`), so one aggregate's keys are one person's keys. |
 | Projection, read model | Query-side state derived by replaying events. |
 | Claim check | A reference in a message to a payload stored elsewhere (EIP). |
 | Forgettable payload | Personal data held outside the event so it can be erased (Verraes). |
