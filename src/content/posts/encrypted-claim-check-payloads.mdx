@@ -24,8 +24,8 @@ Quick test: if an S3 bucket lost a thousand payloads tonight, would your system 
 
 ## The Design in Five Lines
 
-1. Events don't carry sensitive payloads. They carry a claim check, a URI to an encrypted blob, plus a keyed digest of the plaintext.
-2. Each aggregate has its own encryption key and digest key. For personal data the aggregate is usually the person: a `Customer`, a `Patient`, an `Account`. So "per-aggregate key" in practice means one key per person. Erasure appends a tombstone event to the stream and destroys both keys. The encrypted blobs can then be deleted as well. The log is never rewritten.
+1. Events don't carry sensitive payloads. They carry a claim check, a URI to an encrypted blob, plus a salted digest of the plaintext whose salt is sealed inside the blob.
+2. Each aggregate has its own encryption key, and it is the only secret the design needs. For personal data the aggregate is usually the person: a `Customer`, a `Patient`, an `Account`. So "per-aggregate key" in practice means one key per person. Erasure appends a tombstone event to the stream and destroys the key. The encrypted blobs can then be deleted as well. The log is never rewritten.
 3. Readers return `Shredded` only when a tombstone says so. A missing payload with no tombstone yet is `Pending`, and becomes a loud error if the stream never produces one.
 4. Ciphers, keys, and storage backends can all be swapped without touching a single event, and the digest each event has carried since it was written proves the payload behind it hasn't changed.
 5. Sensitive data stays in its original domain: other domains hold the person's ID and join at query time. A shred event flows through the normal pipeline, so every read model, cache, and index purges its copies.
@@ -61,16 +61,11 @@ There are two records, kept apart on purpose.
 - **The event** lives in the immutable stream: `aggregate_id`, `event_id`, `sequence`, metadata, `claim_check_uri`, `payload_digest`, `digest_alg`.
 - **The blob** lives in a mutable store: `aggregate_id`, `address`, `key_version`, and the AEAD ciphertext with its nonce and tag.
 
-The claim-check URI carries an **address** that locates the blob. The address never changes, even when the blob is re-encrypted. The **digest** is an HMAC of the plaintext under a per-aggregate key, so it verifies the payload no matter which cipher protects it. A content hash could serve as both, and that is ordinary content-addressable storage. But a content hash leaks content, and it forces the question of whether the address changes when the encryption does. Keeping them separate lets each change for its own reasons.
+The claim-check URI carries an **address** that locates the blob. The address never changes, even when the blob is re-encrypted. The **digest** is a salted hash of the plaintext, with the salt sealed inside the encrypted blob, so it verifies the payload no matter which cipher protects it. A content hash could serve as both, and that is ordinary content-addressable storage. But a content hash leaks content, and it forces the question of whether the address changes when the encryption does. Keeping them separate lets each change for its own reasons.
 
 `key_version` sits on the blob, not the event. That one placement is why key rotation and cipher changes never touch the stream.
 
-Each aggregate has two keys, destroyed together:
-
-| Key | Purpose | Rotates? |
-|-----|---------|----------|
-| DEK (data encryption key) | Encrypts payload blobs | Yes, versioned |
-| Digest key | Computes HMAC digests | No, because the digests live in immutable events |
+Each aggregate has one secret: its **DEK** (data encryption key), versioned so it can rotate. The digest needs no key of its own. Its secret is a random salt per payload, stored only inside the ciphertext, so destroying the DEK destroys every salt with it. (See [the payload digest](#the-payload-digest) for why that is enough.)
 
 The authoritative tombstone is the shred event in the aggregate's own stream. The key record also carries a state, `ACTIVE` or `SHREDDED` (a timestamp, no key material), but that is a fast path for readers, not the source of truth. The stream is the most durable thing in the system, so that is where erasure is recorded.
 
@@ -127,7 +122,7 @@ This design puts everything that has to change in a mutable layer:
 | Event: URI, digest, `digest_alg` | Immutable stream | Never | Not needed |
 | Ciphertext and `key_version` | Mutable blob record | Yes | Re-encrypt in place |
 | Key wrapping, key store | KMS or key store | Yes | Re-wrap or migrate keys |
-| Digest algorithm | Per event, via `digest_alg` | New events only | New events use the new MAC |
+| Digest algorithm | Per event, via `digest_alg` | New events only | New events use the new hash |
 
 **Swapping the payload cipher, or rotating a key, is one procedure.** The algorithm is a property of the key version, so a cipher change is a rotation in which version N+1 uses a new algorithm.
 
@@ -140,14 +135,14 @@ Every blob is readable under exactly one recorded version at all times, so a cra
 
 **Swapping the key layer** is cheaper still. With envelope encryption, changing the KEK or moving to another KMS means re-wrapping one small key record per aggregate, and no payload is touched. That is also where the quantum exposure sits. The payloads are under a symmetric cipher, and NIST expects AES-128, -192, and -256 to remain safe.<sup>[17](#ref-nist-pqc-faq)</sup> The quantum-vulnerable public-key algorithms appear around the keys, in transport, export, and TLS to the KMS, so replacing them is a key-layer change.
 
-**The digest algorithm** is the one thing that cannot migrate, because old digests sit in immutable events. `digest_alg` lets new events use a new MAC. That is why the digest is the most conservative choice in the design. HMAC's security rests on its compression function behaving as a pseudorandom function, not on collision resistance,<sup>[18](#ref-bellare-hmac)</sup> so the collision attacks that retired MD5 and SHA-1 do not carry over the same way.
+**The digest algorithm** is the one thing that cannot migrate, because old digests sit in immutable events. `digest_alg` lets new events use a new hash. That is why the digest is the most conservative choice in the design: SHA-256, with SHA-3 waiting behind `digest_alg`. A weakened hash would threaten what the digest proves, not what it hides. To pass off a different payload as an existing one, an attacker needs a second preimage, a much harder problem than the collisions that retired MD5 and SHA-1, and the salt keeps the payload secret either way.
 
 **What swapping cannot fix:** copies that already exist. Backups, replicas, and anything exfiltrated stay under the old cipher. NIST names this threat "harvest now, decrypt later."<sup>[5](#ref-nist-8547)</sup> A shred is only as permanent as the cipher on every remaining copy. Use a strong symmetric cipher, delete shredded blobs from the live store, and put blob-store backups on an expiry schedule, the same discipline key backups need.
 
 ## Shredding and the Copies Downstream
 
 1. Append a shred event, the tombstone, to the aggregate's stream. It carries the aggregate ID, a timestamp, and a reason code, never content. This is the commit point: from here on, the stream says the aggregate is erased.
-2. The key store's handler for the shred event marks the key record `SHREDDED` and destroys every DEK version and the digest key.
+2. The key store's handler for the shred event marks the key record `SHREDDED` and destroys every DEK version. The salts are inside the ciphertext, so the digests become unlinkable in the same act.
 3. Every projection, snapshot store, cache, and search index purges what it derived from that aggregate.
 4. All shred handlers are idempotent, because replays deliver the event again.
 5. Delete the ciphertext blobs, if you prefer to.
@@ -184,27 +179,27 @@ The log is still append-only, and the history is intact. The person is gone from
 ### The payload digest
 
 ```
-digest = HMAC-SHA-256(digest_key[aggregate_id],
-                      len(aggregate_id) || aggregate_id ||
-                      len(event_id)     || event_id     ||
-                      payload_bytes)
+salt   = 32 random bytes, fresh for each payload
+blob   = AEAD-Encrypt(DEK, salt || payload_bytes)
+digest = SHA-256(len(aggregate_id) || aggregate_id ||
+                 len(event_id)     || event_id     ||
+                 salt || payload_bytes)
 ```
 
-It is checked on every read, after decryption and independently of the AEAD tag. The tag says the ciphertext wasn't altered. The digest says this is the plaintext this event refers to, which catches a valid blob served in the wrong place. Each part of the formula closes a hole:
+This is a **hash commitment**. The event commits to the payload without revealing it, and the blob holds the opening. It is checked on every read, after decryption and independently of the AEAD tag. The tag says the ciphertext wasn't altered. The digest says this is the plaintext this event refers to, which catches a valid blob served in the wrong place. Each part of the formula closes a hole:
 
-- **HMAC, not a salted hash.** With `hash(salt || payload)` in the event, anyone can guess a low-entropy payload, hash it, and compare, even after the encryption key is gone. This is a confirmation-of-file attack, documented by Tahoe-LAFS in 2008 for convergent encryption, and the defense is the same: mix a secret into the derivation.<sup>[4](#ref-tahoe)</sup> An HMAC needs the key,<sup>[19](#ref-rfc2104)</sup> and once the key is destroyed the digest is unlinkable. The secret-prefix form, `hash(key || payload)`, is also vulnerable to length extension.
-- **Aggregate and event IDs, length-prefixed.** Without them, identical payloads produce identical digests ("these two customers gave the same answer"). The IDs also bind the digest to its event. Length prefixes make the encoding unambiguous. The cost is no deduplication, and that cost is accepted.
-- **The exact stored bytes.** Protobuf serialization is not canonical, even in deterministic mode,<sup>[20](#ref-protobuf)</sup> so re-encoding before verification produces false tamper failures. Re-encryption must carry those bytes through unchanged.
-- **Constant-time comparison**, as with any MAC.
-
-The trade-off: the digest key cannot rotate, and every verifying reader holds it. A leak allows guess-and-confirm against one aggregate until that aggregate is shredded. The blast radius of one aggregate is the main argument for per-aggregate keys.
+- **A secret salt, not a stored one.** With a salt stored beside the hash, anyone can guess a low-entropy payload, hash it, and compare, even after the encryption key is gone. This is a confirmation-of-file attack, documented by Tahoe-LAFS in 2008 for convergent encryption, and the defense is the same: mix a secret into the derivation.<sup>[4](#ref-tahoe)</sup> Here the secret is 256 random bits that exist only inside the ciphertext. While the key lives, a reader decrypts the salt and verifies. Once the key is destroyed, the salt is gone and the digest is unlinkable. SD-JWT uses the same construction to hide claims in a signed token: the token carries salted digests, and the salt travels separately, so withholding it hides the claim.<sup>[18](#ref-rfc9901)</sup>
+- **No digest key.** An HMAC under a per-aggregate key would also work, but that key could never rotate (its digests are immutable), every verifying reader would hold it, and a leak would allow guess-and-confirm until the aggregate was shredded. The salt removes the key, the rotation problem, and the leak risk, and it costs one hash pass instead of HMAC's two.
+- **Aggregate and event IDs, length-prefixed.** They bind the digest to its event, so a valid blob moved under another event fails. Length prefixes make the encoding unambiguous. The fresh salt already makes identical payloads produce different digests, even within one aggregate. The cost is no deduplication, and that cost is accepted.
+- **The exact stored bytes.** Protobuf serialization is not canonical, even in deterministic mode,<sup>[19](#ref-protobuf)</sup> so re-encoding before verification produces false tamper failures. Re-encryption must carry those bytes through unchanged.
+The one rule: **the salt never leaves the ciphertext.** Not in the event, not in logs, not in metadata. A salt in the clear turns the commitment back into the guessable salted hash it replaced.
 
 ### Address modes
 
 | Mode | Address | Use |
 |------|---------|-----|
-| `RANDOM` (default) | 256-bit CSPRNG value | Leaks nothing; independent of the digest key |
-| `DIGEST` | Equal to the payload digest | Content addressing with a keyed hash, so not a confirmation oracle |
+| `RANDOM` (default) | 256-bit CSPRNG value | Leaks nothing; independent of the content |
+| `DIGEST` | Equal to the payload digest | Content addressing with a secret salt, so not a confirmation oracle. A writer retrying the same event reuses its salt, so the retry lands on the same address |
 
 Readers treat the address as opaque and never derive it from content, so the mode is a write-side policy. Switching modes affects new blobs only. Address and digest are separate fields even when they are equal, so a mode switch never changes a schema. Policy granularity (per store, per aggregate type, or global) is open.
 
@@ -214,15 +209,15 @@ Readers treat the address as opaque and never derive it from content, so the mod
 angzarr-blob://<store-id>/<aggregate_id>/<address>
 ```
 
-The URI follows RFC 3986 syntax.<sup>[21](#ref-rfc3986)</sup> `store-id` is a logical name like `primary` or `archive-eu`, resolved by configuration to an adapter: an S3 or GCS bucket, or a database table keyed by `(aggregate_id, address)`. Events are immutable, so a URI that named a physical bucket would pin the blob there forever. A logical name lets you move data, for example to meet changing residency rules, by remapping the store with no event rewritten. Credentials and presigned URLs never go in the URI. An event is the most widely replicated thing in the system. Open: per-blob location overrides for gradual migrations, and hex versus base64url for the address.
+The URI follows RFC 3986 syntax.<sup>[20](#ref-rfc3986)</sup> `store-id` is a logical name like `primary` or `archive-eu`, resolved by configuration to an adapter: an S3 or GCS bucket, or a database table keyed by `(aggregate_id, address)`. Events are immutable, so a URI that named a physical bucket would pin the blob there forever. A logical name lets you move data, for example to meet changing residency rules, by remapping the store with no event rewritten. Credentials and presigned URLs never go in the URI. An event is the most widely replicated thing in the system. Open: per-blob location overrides for gradual migrations, and hex versus base64url for the address.
 
 ### Encryption
 
-The AEAD is open: AES-256-GCM<sup>[22](#ref-gcm)</sup> or XChaCha20-Poly1305.<sup>[23](#ref-xchacha)</sup> XChaCha20's 192-bit nonce makes random nonces safe under a long-lived key, but it was never published as an RFC; its IETF draft expired. Even so, [libsodium](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction), [Tink](https://developers.google.com/tink/aead), and [Go's x/crypto](https://pkg.go.dev/golang.org/x/crypto/chacha20poly1305#NewX) all implement it. Either way, `aggregate_id` and `address` go in as associated data,<sup>[24](#ref-rfc5116)</sup> so a blob swapped into another aggregate or address fails authentication.
+The AEAD is open: AES-256-GCM<sup>[21](#ref-gcm)</sup> or XChaCha20-Poly1305.<sup>[22](#ref-xchacha)</sup> XChaCha20's 192-bit nonce makes random nonces safe under a long-lived key, but it was never published as an RFC; its IETF draft expired. Even so, [libsodium](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction), [Tink](https://developers.google.com/tink/aead), and [Go's x/crypto](https://pkg.go.dev/golang.org/x/crypto/chacha20poly1305#NewX) all implement it. Either way, `aggregate_id` and `address` go in as associated data,<sup>[23](#ref-rfc5116)</sup> so a blob swapped into another aggregate or address fails authentication.
 
 ### Write path
 
-Serialize, compute the digest, choose the address, encrypt under the current DEK version, build the URI, store the blob, then append the event. The event append is the commit point, so the worst case is an orphan blob, never an event pointing at nothing. If the blobs live in the event database, both writes share a transaction. Across backends they can't, so orphans need a garbage-collection sweep. The same sweep resolves `Pending` items from point reads against their streams. Its cadence and grace period are open.
+Serialize, generate the salt, compute the digest, choose the address, encrypt the salt and payload under the current DEK version, build the URI, store the blob, then append the event. The event append is the commit point, so the worst case is an orphan blob, never an event pointing at nothing. If the blobs live in the event database, both writes share a transaction. Across backends they can't, so orphans need a garbage-collection sweep. The same sweep resolves `Pending` items from point reads against their streams. Its cadence and grace period are open.
 
 ## The Tests Are the Spec
 
@@ -241,7 +236,8 @@ Serialize, compute the digest, choose the address, encrypt under the current DEK
 - **Backends.** Round-trip, rotation, and shred pass against every adapter.
 - **Migration.** Remap a store to a new backend, and every existing URI resolves with no event rewritten.
 - **Outage.** An unreachable backend yields `StoreUnavailable`, never `MissingBlob` or `Shredded`.
-- **Confirmation resistance.** With the digest key destroyed, no digest or `DIGEST`-mode address can be confirmed against a guess, and no plain-hash fallback exists.
+- **Confirmation resistance.** With the DEK destroyed, no digest or `DIGEST`-mode address can be confirmed against a guess, and no plain-hash fallback exists.
+- **The salt stays sealed.** No event, log line, metric, or metadata field ever contains a salt.
 
 A round trip only proves the happy path. Erasure lives entirely on the unhappy one. The integrity and outage tests are the ones that prove every way the system can break produces something other than a quiet `Shredded`.
 
@@ -269,15 +265,15 @@ None of these change the core. An address only locates a blob, and a digest only
 | Crypto-shredding | Erasure by destroying the decryption key. |
 | DEK, KEK | Data encryption key; key encryption key, which wraps DEKs in envelope encryption. |
 | AEAD | Authenticated encryption with associated data, such as AES-GCM or ChaCha20-Poly1305. |
-| HMAC | Hash-based message authentication code (RFC 2104). |
+| Hash commitment | A hash of a secret random salt and a value. It reveals nothing about the value without the salt, and binds to the value once the salt is shown. |
 | Tombstone | The shred event in an aggregate's stream, recording that it was erased on purpose. |
 | `Pending` | A missing payload whose verdict, shredded or lost, waits for the stream to decide. |
 | Confirmation-of-file attack | Confirming a guessed plaintext against a deterministic value derived from it. |
-| Address, payload digest, store ID *(Angzarr)* | Blob locator; HMAC of the plaintext stored in the event; logical name for a blob backend. |
+| Address, payload digest, store ID *(Angzarr)* | Blob locator; salted hash commitment to the plaintext, stored in the event; logical name for a blob backend. |
 
 ## References
 
-1. <span id="ref-gdpr"></span>[Regulation (EU) 2016/679 (General Data Protection Regulation)](https://eur-lex.europa.eu/eli/reg/2016/679/oj), EUR-Lex. Articles cited: 4(12) personal data breach; 12(3) time limits for responding to requests (the UK has since moved its version into Article 12A<sup>[25](#ref-uk-12a)</sup>); 17 right to erasure; 30 records of processing activities; 33 breach notification; 83(4) and 83(5) administrative fines.
+1. <span id="ref-gdpr"></span>[Regulation (EU) 2016/679 (General Data Protection Regulation)](https://eur-lex.europa.eu/eli/reg/2016/679/oj), EUR-Lex. Articles cited: 4(12) personal data breach; 12(3) time limits for responding to requests (the UK has since moved its version into Article 12A<sup>[24](#ref-uk-12a)</sup>); 17 right to erasure; 30 records of processing activities; 33 breach notification; 83(4) and 83(5) administrative fines.
 2. <span id="ref-edpb-breach"></span>European Data Protection Board, [Guidelines 9/2022 on personal data breach notification under GDPR](https://www.edpb.europa.eu/system/files/2023-04/edpb_guidelines_202209_personal_data_breach_notification_v2.0_en.pdf), version 2.0, adopted 28 March 2023, paragraphs 17 to 22. Replaces the Article 29 Working Party's WP250 rev.01.
 3. <span id="ref-dpc-twitter"></span>Data Protection Commission (Ireland), ["Data Protection Commission announces decision in Twitter inquiry"](https://www.dataprotection.ie/en/news-media/press-releases/data-protection-commission-announces-decision-twitter-inquiry), 15 December 2020. Infringements of GDPR Articles 33(1) and 33(5); fine confirmed by the Dublin Circuit Court in October 2021.
 4. <span id="ref-tahoe"></span>Zooko Wilcox-O'Hearn, ["Drew Perttula and Attacks on Convergent Encryption"](https://tahoe-lafs.org/hacktahoelafs/drew_perttula.html), Tahoe-LAFS, March 2008.
@@ -294,11 +290,10 @@ None of these change the core. An address only locates a blob, and a digest only
 15. <span id="ref-int08h"></span>int08h, ["P-256, Workhorse Elliptic Curve, Dies at 29"](https://www.int08h.com/post/p-256-obituary/), December 2026. Satire.
 16. <span id="ref-nist-cswp39"></span>NIST, [CSWP 39: Considerations for Achieving Crypto Agility: Strategies and Practices](https://csrc.nist.gov/pubs/cswp/39/upd1/considerations-for-achieving-crypto-agility/final), December 2025, updated June 2026.
 17. <span id="ref-nist-pqc-faq"></span>NIST, [Post-Quantum Cryptography FAQs](https://csrc.nist.gov/projects/post-quantum-cryptography/faqs).
-18. <span id="ref-bellare-hmac"></span>M. Bellare, ["New Proofs for NMAC and HMAC: Security without Collision-Resistance"](https://eprint.iacr.org/2006/043), CRYPTO 2006; full version in *Journal of Cryptology* 28(4), 2015.
-19. <span id="ref-rfc2104"></span>H. Krawczyk, M. Bellare, R. Canetti, [RFC 2104: HMAC: Keyed-Hashing for Message Authentication](https://www.rfc-editor.org/rfc/rfc2104), February 1997.
-20. <span id="ref-protobuf"></span>["Proto Serialization Is Not Canonical"](https://protobuf.dev/programming-guides/serialization-not-canonical/), Protocol Buffers documentation.
-21. <span id="ref-rfc3986"></span>T. Berners-Lee, R. Fielding, L. Masinter, [RFC 3986: Uniform Resource Identifier (URI): Generic Syntax](https://www.rfc-editor.org/rfc/rfc3986), January 2005.
-22. <span id="ref-gcm"></span>M. Dworkin, [NIST SP 800-38D: Recommendation for Block Cipher Modes of Operation: Galois/Counter Mode (GCM) and GMAC](https://csrc.nist.gov/pubs/sp/800/38/d/final), November 2007.
-23. <span id="ref-xchacha"></span>S. Arciszewski, [draft-irtf-cfrg-xchacha: XChaCha: eXtended-nonce ChaCha and AEAD_XChaCha20_Poly1305](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha), IRTF CFRG Internet-Draft (expired).
-24. <span id="ref-rfc5116"></span>D. McGrew, [RFC 5116: An Interface and Algorithms for Authenticated Encryption](https://www.rfc-editor.org/rfc/rfc5116), January 2008.
-25. <span id="ref-uk-12a"></span>[UK GDPR Article 12](https://www.legislation.gov.uk/eur/2016/679/article/12), legislation.gov.uk, as amended by the Data (Use and Access) Act 2025, which moves the time limit into Article 12A.
+18. <span id="ref-rfc9901"></span>D. Fett, K. Yasuda, B. Campbell, [RFC 9901: Selective Disclosure for JSON Web Tokens](https://www.rfc-editor.org/rfc/rfc9901), November 2025.
+19. <span id="ref-protobuf"></span>["Proto Serialization Is Not Canonical"](https://protobuf.dev/programming-guides/serialization-not-canonical/), Protocol Buffers documentation.
+20. <span id="ref-rfc3986"></span>T. Berners-Lee, R. Fielding, L. Masinter, [RFC 3986: Uniform Resource Identifier (URI): Generic Syntax](https://www.rfc-editor.org/rfc/rfc3986), January 2005.
+21. <span id="ref-gcm"></span>M. Dworkin, [NIST SP 800-38D: Recommendation for Block Cipher Modes of Operation: Galois/Counter Mode (GCM) and GMAC](https://csrc.nist.gov/pubs/sp/800/38/d/final), November 2007.
+22. <span id="ref-xchacha"></span>S. Arciszewski, [draft-irtf-cfrg-xchacha: XChaCha: eXtended-nonce ChaCha and AEAD_XChaCha20_Poly1305](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha), IRTF CFRG Internet-Draft (expired).
+23. <span id="ref-rfc5116"></span>D. McGrew, [RFC 5116: An Interface and Algorithms for Authenticated Encryption](https://www.rfc-editor.org/rfc/rfc5116), January 2008.
+24. <span id="ref-uk-12a"></span>[UK GDPR Article 12](https://www.legislation.gov.uk/eur/2016/679/article/12), legislation.gov.uk, as amended by the Data (Use and Access) Act 2025, which moves the time limit into Article 12A.
