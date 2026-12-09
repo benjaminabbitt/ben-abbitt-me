@@ -158,11 +158,24 @@ Step 5 is optional, because destroying the keys is what makes the data unrecover
 
 Step 3 is the one that destroying a key does not cover. In CQRS the read side holds denormalized plaintext copies by design: a projection decrypts the payload to build its rows, and those rows are outside the cipher's reach. Forgetting on the write side is not enough. Routing the shred through the event pipeline means every consumer that saw the data also receives the instruction to forget it. The shred event doubles as the audit record: it proves the erasure happened, and when, without keeping what was erased.
 
+### Personal data in other aggregates
+
+A person's data does not always stay in their own aggregate. A shipping address ends up on an `Order`, a patient's name on an `Appointment`. Shredding the `Customer` destroys the customer's keys, not the order's.
+
+Data crosses aggregates only through a policy or process manager, which reacts to one domain's events and issues commands to another. That is the place to control it, and there are two ways to do it.
+
+- **Join at query time (preferred).** Don't copy the data at all. The `Order` holds the customer's ID, and projectors and query services join against the customer's domain when they read. One shred at the source then covers every view, because there is nothing to shred anywhere else.
+- **Copy under the same machinery.** When a copy is unavoidable, such as an order that must record the address it shipped to, the policy that writes it structures the event so the personal fields go out as a claim-check payload in the receiving domain, encrypted the same way. It also carries the erasure across: when the person is tombstoned, it appends tombstones to the aggregates it wrote into.
+
+Joining is the better default because it leaves nothing to propagate, so there is nothing to forget to propagate. Copying is safe only if the policy that copies is also the policy that shreds.
+
+### What the stream can't reach
+
 Two gaps remain. **Event metadata** sits outside the blob. The fastest way to defeat crypto-shredding is to put the customer's email in the stream name: that, a header, or a correlation ID survives the shred, and keeping identifiers out of metadata is a modeling rule no storage layer can enforce. **Sinks outside the stream**, such as exports, warehouses, and third-party processors, never see the shred event. The plan is a registry of those sinks with a purge procedure for each. It overlaps with the records of processing GDPR Article 30 already requires, which list recipients of the data.<sup>[1](#ref-gdpr)</sup>
 
 ## Back to the Email
 
-A tombstone is appended to the customer's stream. The key store's handler destroys their keys. The same event goes out, and the read models, caches, and search index purge their copies. The sink registry triggers purges in the warehouse and two processors. The blobs are deleted. Every event is still in the stream, in order, with a claim check that resolves to `Shredded` and a digest nobody can link to anything. Backups hold ciphertext with no key until they expire.
+A tombstone is appended to the customer's stream. The key store's handler destroys their keys. The same event goes out, and the read models, caches, and search index purge their copies. Their orders held only their customer ID, so there is nothing to shred there: the order history views join against a customer who now reads as `Shredded`. The sink registry triggers purges in the warehouse and two processors. The blobs are deleted. Every event is still in the stream, in order, with a claim check that resolves to `Shredded` and a digest nobody can link to anything. Backups hold ciphertext with no key until they expire.
 
 The log is still append-only, and the history is intact. The person is gone from it.
 
@@ -219,6 +232,7 @@ Serialize, compute the digest, choose the address, encrypt under the current DEK
 - **Pending resolution.** Shred, delete the blobs, and replay: reads before the tombstone are `Pending` and resolve to `Shredded` when it is reached. Delete a blob with no tombstone and replay: the rebuild fails at the head with `MissingBlob`.
 - **Corruption is not deferred.** A present blob that fails decryption or the digest check errors immediately, even in an aggregate that is later shredded.
 - **Point reads.** A point read on a missing blob returns `Pending`, never `Shredded` or `MissingBlob`. The sweep later resolves it.
+- **Cross-aggregate copies.** Shred a person: every payload a policy copied into another aggregate reads `Shredded`, and every query-time join returns nothing for them.
 - **Zombie keys.** Restore the key store to before a shred, then replay past the tombstone: the keys are destroyed again.
 - **Integrity.** Flip a ciphertext byte or swap blobs between aggregates: each yields its own distinct error, and none yields `Shredded`.
 - **Address modes.** `RANDOM` and `DIGEST` round-trip through the same reader. Switching mid-stream leaves earlier events readable.
@@ -249,6 +263,7 @@ None of these change the core. An address only locates a blob, and a digest only
 |------|--------------|
 | Aggregate | The DDD consistency boundary, and the unit of shredding. For personal data, usually the person (`Customer`, `Patient`), so one aggregate's keys are one person's keys. |
 | Projection, read model | Query-side state derived by replaying events. |
+| Policy, process manager | A handler that reacts to events in one domain and issues commands to another (EIP's Process Manager). The only path by which data crosses aggregates. |
 | Claim check | A reference in a message to a payload stored elsewhere (EIP). |
 | Forgettable payload | Personal data held outside the event so it can be erased (Verraes). |
 | Crypto-shredding | Erasure by destroying the decryption key. |
